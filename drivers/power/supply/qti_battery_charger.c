@@ -464,7 +464,10 @@ struct battery_chg_dev {
 	u32				*thermal_levels;
 	const char			*wls_fw_name;
 	int				curr_thermal_level;
+	int				applied_thermal_level;
+	int				curr_wlsthermal_level;
 	int				num_thermal_levels;
+	int				num_dt_thermal_levels;
 	atomic_t			state;
 	struct work_struct		subsys_up_work;
 	struct work_struct		usb_type_work;
@@ -492,11 +495,34 @@ struct battery_chg_dev {
 	bool				shutdown_delay_en;
 	bool				support_wireless_charge;
 	bool				support_2s_charging;
+	bool				use_charge_counter_soc_calib;
+	spinlock_t			soc_lock;
+	int				last_soc;
+	s64				last_change_ns;
+	s64				last_counter_query_ns;
+	s64				last_capacity_query_ns;
+	s64				last_auth_unlock_ns;
+	u32				cached_charge_full;
+	u32				cached_charge_counter;
+	u32				cached_capacity;
+	bool				boot_stabilized;
+	bool				boot_provisional;
+	bool				gauge_not_ready;
+	bool				failsafe_recovering;
+	bool				auth_unlock_logged;
+	int				boot_highest_soc;
+	int				boot_counter_soc;
+	int				boot_samples;
+	int				boot_zero_count;
+	s64				last_volt_query_ns;
 	struct delayed_work		xm_prop_change_work;
 	struct delayed_work		charger_debug_info_print_work;
-	/* To track the driver initialization status */
+	struct delayed_work		boot_soc_work;
+	int				resp_ret;
+	/* To track the driver initialization and teardown status */
 	bool				initialized;
 	bool				notify_en;
+	bool				removing;
 };
 
 static const int battery_prop_map[BATT_PROP_MAX] = {
@@ -576,9 +602,9 @@ static const char * const power_supply_usbc_text[] = {
 	"Powered cable w/o sink",
 };
 
-static struct battery_chg_dev *sbcdev ;
+static struct battery_chg_dev *sbcdev;
 
-int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
+static int StringToHex(char *str, unsigned char *out, unsigned int *outlen)
 {
 	char *p = str;
 	char high = 0, low = 0;
@@ -694,6 +720,9 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	if (rc)
 		return rc;
 
+	if (READ_ONCE(bcdev->removing))
+		return -ENODEV;
+
 	/*
 	 * When the subsystem goes down, it's better to return the last
 	 * known values until it comes back up. Hence, return 0 so that
@@ -713,6 +742,7 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	bcdev->pending_opcode = hdr->opcode;
 	bcdev->pending_property = property;
 	bcdev->pending_has_property = has_property;
+	bcdev->resp_ret = 0;
 	bcdev->request_pending = true;
 	spin_unlock_irqrestore(&bcdev->ack_lock, flags);
 
@@ -724,7 +754,9 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 			pr_err("Error, timed out sending message\n");
 			rc = -ETIMEDOUT;
 		} else {
-			rc = 0;
+			spin_lock_irqsave(&bcdev->ack_lock, flags);
+			rc = bcdev->resp_ret;
+			spin_unlock_irqrestore(&bcdev->ack_lock, flags);
 		}
 	}
 	spin_lock_irqsave(&bcdev->ack_lock, flags);
@@ -746,7 +778,7 @@ static int write_ss_auth_prop_id(struct battery_chg_dev *bcdev,
 	req_msg.hdr.opcode = pst->opcode_set;
 	memcpy(req_msg.data, buff, BATTERY_SS_AUTH_DATA_LEN*sizeof(u32));
 
-	pr_debug("psy: prop_id:%d size:%d data[0]:0x%x data[1]:0x%x data[2]:0x%x data[3]:0x%x\n",
+	pr_debug("psy: prop_id:%d size:%zu data[0]:0x%x data[1]:0x%x data[2]:0x%x data[3]:0x%x\n",
 		req_msg.property_id, sizeof(req_msg), req_msg.data[0], req_msg.data[1], req_msg.data[2], req_msg.data[3]);
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
@@ -762,8 +794,9 @@ static int read_ss_auth_property_id(struct battery_chg_dev *bcdev,
 	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
 	req_msg.hdr.opcode = pst->opcode_get;
 
-	pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
-		req_msg.property_id);
+	if (pst->psy)
+		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
+			req_msg.property_id);
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
 }
@@ -780,7 +813,7 @@ static int write_verify_digest_prop_id(struct battery_chg_dev *bcdev,
 	req_msg.slave_fg = bcdev->slave_fg_verify_flag;
 	memcpy(req_msg.digest, buff, BATTERY_DIGEST_LEN);
 
-	pr_debug("psy: prop_id:%d size:%d\n", req_msg.property_id, sizeof(req_msg));
+	pr_debug("psy: prop_id:%d size:%zu\n", req_msg.property_id, sizeof(req_msg));
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
 }
@@ -796,8 +829,9 @@ static int read_verify_digest_property_id(struct battery_chg_dev *bcdev,
 	req_msg.hdr.opcode = pst->opcode_get;
 	req_msg.slave_fg = bcdev->slave_fg_verify_flag;
 
-	pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
-		req_msg.property_id);
+	if (pst->psy)
+		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
+			req_msg.property_id);
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
 }
@@ -820,7 +854,7 @@ static int write_wls_bin_prop_id(struct battery_chg_dev *bcdev, struct psy_state
 	else if(serial_number == total_length/MAX_STR_LEN)
 		memcpy(req_msg.wls_fw_bin, buff, total_length - serial_number*MAX_STR_LEN);
 
-	pr_debug("psy: prop_id:%d size:%d\n", req_msg.property_id, sizeof(req_msg));
+	pr_debug("psy: prop_id:%d size:%zu\n", req_msg.property_id, sizeof(req_msg));
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
 }
@@ -835,8 +869,9 @@ static int show_wls_fw_property_id(struct battery_chg_dev *bcdev,
 	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
 	req_msg.hdr.opcode = pst->opcode_get;
 
-	pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
-		req_msg.property_id);
+	if (pst->psy)
+		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
+			req_msg.property_id);
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
 }
@@ -852,7 +887,8 @@ static int update_wls_fw_version(struct battery_chg_dev *bcdev,
 	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
 	req_msg.hdr.opcode = pst->opcode_set;
 
-	pr_debug("psy: %s prop_id: %u val: %u\n", pst->psy->desc->name,
+	if (pst->psy)
+		pr_debug("psy: %s prop_id: %u val: %u\n", pst->psy->desc->name,
 						req_msg.property_id, val);
 
 	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
@@ -954,14 +990,27 @@ static void battery_chg_notify_enable(struct battery_chg_dev *bcdev)
 static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 {
 	struct battery_chg_dev *bcdev = priv;
+	unsigned long flags;
 
 	pr_debug("state: %d\n", state);
 
+	if (READ_ONCE(bcdev->removing))
+		return;
+
 	atomic_set(&bcdev->state, state);
-	if (state == PMIC_GLINK_STATE_UP)
+	if (state == PMIC_GLINK_STATE_UP) {
 		schedule_work(&bcdev->subsys_up_work);
-	else if (state == PMIC_GLINK_STATE_DOWN)
+	} else if (state == PMIC_GLINK_STATE_DOWN) {
+		bcdev->applied_thermal_level = -EINVAL;
 		bcdev->notify_en = false;
+		spin_lock_irqsave(&bcdev->ack_lock, flags);
+		if (bcdev->request_pending) {
+			bcdev->resp_ret = -ENOTCONN;
+			bcdev->request_pending = false;
+			complete(&bcdev->ack);
+		}
+		spin_unlock_irqrestore(&bcdev->ack_lock, flags);
+	}
 }
 
 /**
@@ -993,10 +1042,10 @@ int qti_battery_charger_get_prop(const char *name,
 		return -ENODEV;
 
 	bcdev = power_supply_get_drvdata(psy);
-	if (!bcdev)
+	if (!bcdev) {
+		power_supply_put(psy);
 		return -ENODEV;
-
-	power_supply_put(psy);
+	}
 
 	switch (prop_id) {
 	case BATTERY_RESISTANCE:
@@ -1008,6 +1057,8 @@ int qti_battery_charger_get_prop(const char *name,
 	default:
 		break;
 	}
+
+	power_supply_put(psy);
 
 	return rc;
 }
@@ -1037,6 +1088,17 @@ static bool validate_message(struct battery_charger_resp_msg *resp_msg,
 	}
 
 	return true;
+}
+
+static void battery_chg_ack_resp_error(struct battery_chg_dev *bcdev,
+				       struct battery_charger_resp_msg *resp_msg,
+				       size_t len, bool *ack_set)
+{
+	if (len == sizeof(*resp_msg) && resp_msg->ret_code) {
+		bcdev->resp_ret = (int)resp_msg->ret_code < 0 ?
+				  (int)resp_msg->ret_code : -EINVAL;
+		*ack_set = true;
+	}
 }
 
 static struct power_supply_desc usb_psy_desc;
@@ -1082,6 +1144,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		/* Handle model response uniquely as it's a string */
 		if (pst->model && len == sizeof(*model_resp_msg)) {
 			memcpy(pst->model, model_resp_msg->model, MAX_STR_LEN);
+			pst->model[MAX_STR_LEN - 1] = '\0';
 			ack_set = true;
 			bcdev->debug_battery_detected = !strcmp(pst->model,
 					MODEL_DEBUG_BOARD);
@@ -1093,6 +1156,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
+		} else {
+			battery_chg_ack_resp_error(bcdev, resp_msg, len,
+						   &ack_set);
 		}
 
 		break;
@@ -1120,6 +1186,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 				}
 			}
 			ack_set = true;
+		} else {
+			battery_chg_ack_resp_error(bcdev, resp_msg, len,
+						   &ack_set);
 		}
 
 		break;
@@ -1129,6 +1198,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		/* Handle model response uniquely as it's a string */
 		if (pst->version && len == sizeof(*wls_fw_ver_resp_msg)) {
 			memcpy(pst->version, wls_fw_ver_resp_msg->version, MAX_STR_LEN);
+			pst->version[MAX_STR_LEN - 1] = '\0';
 			ack_set = true;
 			break;
 		}
@@ -1137,6 +1207,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
+		} else {
+			battery_chg_ack_resp_error(bcdev, resp_msg, len,
+						   &ack_set);
 		}
 
 		break;
@@ -1158,6 +1231,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 			resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
+		} else {
+			battery_chg_ack_resp_error(bcdev, resp_msg, len,
+						   &ack_set);
 		}
 
 		break;
@@ -1167,6 +1243,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	case BC_XM_STATUS_SET:
 		if (validate_message(data, len))
 			ack_set = true;
+		else
+			battery_chg_ack_resp_error(bcdev, resp_msg, len,
+						   &ack_set);
 
 		break;
 	case BC_SET_NOTIFY_REQ:
@@ -1349,6 +1428,8 @@ static void battery_chg_fb_notifier_work(struct work_struct *work)
 
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 			XM_PROP_FB_BLANK_STATE, READ_ONCE(bcdev->blank_state));
+	if (rc < 0)
+		pr_debug("Failed to write XM_PROP_FB_BLANK_STATE, rc=%d\n", rc);
 }
 
 static void handle_notification(struct battery_chg_dev *bcdev, void *data,
@@ -1436,9 +1517,9 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
 		hdr->type, hdr->opcode, len);
 
-	if (!bcdev->initialized) {
-		pr_debug("Driver initialization failed: Dropping glink callback message: state %d\n",
-			 bcdev->state);
+	if (!READ_ONCE(bcdev->initialized) || READ_ONCE(bcdev->removing)) {
+		pr_debug("Driver initialization failed or removing: Dropping glink callback message: state %d\n",
+			 atomic_read(&bcdev->state));
 		return 0;
 	}
 
@@ -1816,34 +1897,10 @@ static struct power_supply_desc usb_psy_desc = {
 	.property_is_writeable	= usb_psy_prop_is_writeable,
 };
 
-static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
-					u32 fcc_ua)
+static int battery_chg_apply_thermal_level(struct battery_chg_dev *bcdev,
+					   int val, bool force)
 {
-	int rc;
-
-	if (bcdev->restrict_chg_en) {
-		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
-		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
-	}
-
-	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
-				BATT_CHG_CTRL_LIM, fcc_ua);
-	if (rc < 0) {
-		pr_err("Failed to set FCC %u, rc=%d\n", fcc_ua, rc);
-	} else {
-		pr_debug("Set FCC to %u uA\n", fcc_ua);
-		bcdev->last_fcc_ua = fcc_ua;
-	}
-
-	return rc;
-}
-
-static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
-					int val)
-{
-	int rc;
-//	u32 fcc_ua, prev_fcc_ua;
-	pr_err("set thermal-level: %d num_thermal_levels: %d \n", val, bcdev->num_thermal_levels);
+	int rc, hw_val = val;
 
 	if (!bcdev->num_thermal_levels)
 		return 0;
@@ -1856,31 +1913,1053 @@ static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
 	if (val < 0 || val >= bcdev->num_thermal_levels)
 		return -EINVAL;
 
+#ifndef CONFIG_QTI_BATTERY_TAOYAO_STOCK
+	if (!force && val == bcdev->curr_thermal_level)
+		return 0;
+#endif
+	pr_err("set thermal-level: %d num_thermal_levels: %d \n",
+	       val, bcdev->num_thermal_levels);
+
+	/*
+	 * Honour the software FCC gate set by charging_enabled / restrict_chg /
+	 * restrict_cur sysfs nodes. When restrict_chg_en is set (charging
+	 * disabled) skip the BATT_CHG_CTRL_LIM index write and track the level;
+	 * when restrict_fcc_ua caps allowed current, clamp to the nearest DT
+	 * level that does not exceed the cap.
+	 */
+	if (bcdev->restrict_chg_en) {
+		if (!bcdev->restrict_fcc_ua) {
+			pr_debug("FCC gate: charging disabled, skipping level %d\n",
+				 val);
+			bcdev->curr_thermal_level = val;
+			bcdev->applied_thermal_level = -EINVAL;
+			return 0;
+		}
+		if (bcdev->thermal_levels && bcdev->num_dt_thermal_levels > 0 &&
+		    hw_val < bcdev->num_dt_thermal_levels &&
+		    bcdev->thermal_levels[hw_val] > bcdev->restrict_fcc_ua) {
+			int i, clamped = bcdev->num_dt_thermal_levels - 1;
+
+			for (i = hw_val + 1; i < bcdev->num_dt_thermal_levels; i++) {
+				if (bcdev->thermal_levels[i] <= bcdev->restrict_fcc_ua) {
+					clamped = i;
+					break;
+				}
+			}
+			hw_val = clamped;
+		}
+	}
+
+	if (force && hw_val == bcdev->applied_thermal_level) {
+		bcdev->curr_thermal_level = val;
+		return 0;
+	}
+
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
-				BATT_CHG_CTRL_LIM, val);
+				BATT_CHG_CTRL_LIM, hw_val);
 	if (rc < 0)
-		pr_err("Failed to set ccl:%d, rc=%d\n", val, rc);
+		pr_err("Failed to set ccl:%d, rc=%d\n", hw_val, rc);
 
 #ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
-	if (!rc)
+	if (!rc) {
 		bcdev->curr_thermal_level = val;
+		bcdev->applied_thermal_level = hw_val;
+	}
 #else
 	bcdev->curr_thermal_level = val;
-#endif
-#if 0
-	fcc_ua = bcdev->thermal_levels[val];
-	prev_fcc_ua = bcdev->thermal_fcc_ua;
-	bcdev->thermal_fcc_ua = fcc_ua;
-
-	rc = __battery_psy_set_charge_current(bcdev, fcc_ua);
 	if (!rc)
-		bcdev->curr_thermal_level = val;
-	else
-		bcdev->thermal_fcc_ua = prev_fcc_ua;
-		bcdev->thermal_fcc_ua = fcc_ua;
-	}
+		bcdev->applied_thermal_level = hw_val;
 #endif
 	return rc;
+}
+
+static int __battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
+					u32 fcc_ua)
+{
+	/*
+	 * On the taoyao/SM7325 platform the ADSP uses BATT_CHG_CTRL_LIM as a
+	 * thermal-level index register, not a microamp register.  Record the
+	 * requested software cap in last_fcc_ua and push the clamped thermal
+	 * level index via battery_chg_apply_thermal_level().
+	 */
+	if (bcdev->restrict_chg_en) {
+		fcc_ua = min_t(u32, fcc_ua, bcdev->restrict_fcc_ua);
+		fcc_ua = min_t(u32, fcc_ua, bcdev->thermal_fcc_ua);
+	}
+
+	pr_debug("FCC gate: %u uA (restrict_chg_en=%d restrict_fcc_ua=%u)\n",
+		 fcc_ua, bcdev->restrict_chg_en, bcdev->restrict_fcc_ua);
+	bcdev->last_fcc_ua = fcc_ua;
+
+	if (!READ_ONCE(bcdev->initialized) || READ_ONCE(bcdev->removing))
+		return 0;
+
+	return battery_chg_apply_thermal_level(bcdev, bcdev->curr_thermal_level,
+					       true);
+}
+
+static int battery_psy_set_charge_current(struct battery_chg_dev *bcdev,
+					int val)
+{
+	return battery_chg_apply_thermal_level(bcdev, val, false);
+}
+
+#define MIN_DISCHARGE_STEP_NS	(20 * NSEC_PER_SEC)
+#define MIN_CHARGE_STEP_NS	(10 * NSEC_PER_SEC)
+#define SLEEP_RESET_INTERVAL_NS	(300 * NSEC_PER_SEC)
+#define COUNTER_REFRESH_NS	(5 * NSEC_PER_SEC)
+#define BOOT_STABILIZE_WINDOW_NS (15 * NSEC_PER_SEC)
+#define AUTH_UNLOCK_RETRY_NS	(5 * NSEC_PER_SEC)
+/* Charge is considered terminated at/above this level while a charger is on. */
+#define SOC_FULL_PCT		99
+/*
+ * A jump this large after a long suspend is a real resync, not smoother noise:
+ * the pack has rested, so the gauge value replays trustworthily.
+ */
+#define SOC_RESYNC_PCT		8
+/*
+ * Boot low-SOC guard.
+ *
+ * While the fuel gauge is still starting, the ADSP can answer a capacity query
+ * with a 1% placeholder while charge_counter reads 0, even though the cell is
+ * half full. Publishing that latches the boot value, and because the
+ * steady-state smoother only walks down while discharging, the display then
+ * stays at 1% until the next deep-sleep resync five minutes later -- which is
+ * long enough to reach the low-battery shutdown path.
+ *
+ * So: a Coulomb counter at or below 1% of charge_full is treated as unusable
+ * (an unseeded counter cannot be told apart from an empty one), and while the
+ * pack is above SOC_BOOT_GUARD_UV a suspect low reading is replaced by a
+ * coarse voltage estimate. Below that voltage the reading is trusted, so a
+ * genuinely empty pack still reports low and still shuts the device down.
+ *
+ * The voltage itself is only usable when the gauge has already measured it.
+ * While the gauge is still starting, BATT_VOLT_NOW answers a fixed 3.700 V and
+ * BATT_TEMP a fixed 50.0 degC next to the 1% capacity and the zero counter.
+ * Deriving an OCV SOC from that placeholder published 18% for a pack that was
+ * at 50% (on-device, 2026-11-16), so the placeholder triple is detected and
+ * held instead of estimated.
+ */
+#define SOC_BOOT_GUARD_NS	(60 * NSEC_PER_SEC)
+#define SOC_BOOT_SUSPECT_PCT	5
+#define SOC_BOOT_GUARD_UV	3500000
+/* Power-on placeholders of the ADSP battery channel. */
+#define SOC_PLACEHOLDER_UV	3700000
+#define SOC_PLACEHOLDER_TEMP	500	/* 50.0 degC in 0.1 degC */
+#define SOC_PLACEHOLDER_FULL	4500000
+#define SOC_PLACEHOLDER_COUNTER	4600000
+/*
+ * Provisional level published while the gauge is not ready: above the 15%
+ * low-battery warning and far from the 1% shutdown path, yet low enough that it
+ * is not mistaken for a healthy reading. Replaced by the first real
+ * measurement, in either direction.
+ */
+#define SOC_HOLD_PCT		20
+/* Retry cadence while the gauge is not ready. */
+#define SOC_FAST_POLL_NS	(1 * NSEC_PER_SEC)
+
+/*
+ * Pick the SOC the state machine should converge on.
+ *
+ * The Coulomb counter is the primary source: it is the charge the pack actually
+ * has left, so it follows a heavy load instead of lagging behind it. The fused
+ * ADSP estimate is the fallback for the rounds where the counter cannot be used
+ * (fail-safe telemetry, unseeded counter after a gauge reset).
+ *
+ * raw_soc < 0 means the Coulomb path was unusable this round.
+ */
+static int battery_soc_blend(int raw_soc, int fallback_soc)
+{
+	/* Unseeded counter after reset: never let it drag a healthy gauge down */
+	if (raw_soc > 0 && raw_soc <= 5 && fallback_soc > 15)
+		return fallback_soc;
+
+	if (raw_soc < 0)
+		return fallback_soc > 0 ? fallback_soc : 0;
+
+	return raw_soc;
+}
+
+/*
+ * An unseeded Coulomb counter reads 0 after a gauge reset, which is
+ * indistinguishable from an empty pack. Anything at or below 1% of charge_full
+ * is therefore treated as unusable rather than as a real 1%.
+ */
+static bool battery_counter_unusable(u32 charge_full, u32 charge_counter)
+{
+	if (!charge_full)
+		return true;
+
+	return charge_counter <= charge_full / 100;
+}
+
+/*
+ * Time-based step for the steady-state display.
+ *
+ * One point per *read* let a slow poller lag forever: a five minute gap moved
+ * the display one point while the pack drained five. Move by the number of
+ * whole step_ns intervals that actually elapsed instead, and keep only the
+ * sub-step remainder in last_change_ns, so a slow poller follows a real drain
+ * while a fast poller still cannot move faster than one point per step_ns.
+ * The caller fixes the direction (discharging only steps down, charging only
+ * steps up) and target_soc bounds the movement, so a long gap cannot
+ * overshoot.
+ *
+ * Every whole interval is consumed even when target_soc is already reached:
+ * banking idle time would let a later read jump by points it did not earn
+ * within the measured interval.
+ */
+static void battery_soc_step(struct battery_chg_dev *bcdev, int target_soc,
+			     s64 step_ns, s64 now)
+{
+	s64 elapsed = now - bcdev->last_change_ns;
+	int delta, room, steps;
+
+	if (elapsed < step_ns)
+		return;
+
+	delta = target_soc - bcdev->last_soc;
+	room = delta < 0 ? -delta : delta;
+	steps = (int)(elapsed / step_ns);
+	if (steps > room)
+		steps = room;
+
+	bcdev->last_change_ns += (elapsed / step_ns) * step_ns;
+	if (steps <= 0)
+		return;
+
+	bcdev->last_soc += delta < 0 ? -steps : steps;
+}
+
+/*
+ * The boot latch prefers the value of a usable sample (the Coulomb counter,
+ * or the ADSP rescue value when the counter is clearly unseeded) over max()
+ * across all samples, which remains only for the rounds where the counter was
+ * unusable throughout and still protects against a low ADSP placeholder. An
+ * unconditional max() re-inflated the display on every reboot by the ADSP's
+ * lead over the counter (the 17:46 case: counter 25 %, ADSP 26 %).
+ */
+static int battery_boot_soc(struct battery_chg_dev *bcdev)
+{
+	return bcdev->boot_counter_soc >= 0 ? bcdev->boot_counter_soc
+					    : bcdev->boot_highest_soc;
+}
+
+/* Poll faster while the gauge is still starting. */
+static s64 battery_soc_poll_ns(struct battery_chg_dev *bcdev)
+{
+	return bcdev->gauge_not_ready ? SOC_FAST_POLL_NS : COUNTER_REFRESH_NS;
+}
+
+/*
+ * Rate-limit GLINK counter polls (1s while starting, 5s steady-state) and
+ * refresh charge_full until settled or whenever empty/placeholder values could
+ * hide an ADSP fail-safe reset or mask the pack's real learned capacity.
+ */
+static void battery_soc_refresh_counters(struct battery_chg_dev *bcdev,
+					 struct psy_state *pst, s64 now,
+					 u32 *charge_full,
+					 u32 *charge_counter)
+{
+	bool polled = false;
+	u32 raw_full;
+	int rc;
+
+	if (!bcdev->last_counter_query_ns ||
+	    (now - bcdev->last_counter_query_ns >= battery_soc_poll_ns(bcdev))) {
+		polled = true;
+		rc = read_property_id(bcdev, pst, BATT_CHG_COUNTER);
+		if (rc >= 0) {
+			bcdev->last_counter_query_ns = now;
+			bcdev->cached_charge_counter = pst->prop[BATT_CHG_COUNTER];
+		} else if (bcdev->last_counter_query_ns) {
+			bcdev->last_counter_query_ns = now;
+		}
+	}
+	*charge_counter = bcdev->last_counter_query_ns ?
+			  bcdev->cached_charge_counter : pst->prop[BATT_CHG_COUNTER];
+
+	if (!bcdev->cached_charge_full ||
+	    (polled && (!bcdev->boot_stabilized || bcdev->boot_provisional ||
+			bcdev->failsafe_recovering || *charge_counter == 0 ||
+			*charge_counter == SOC_PLACEHOLDER_COUNTER ||
+			bcdev->cached_charge_full == SOC_PLACEHOLDER_FULL))) {
+		rc = read_property_id(bcdev, pst, BATT_CHG_FULL);
+		if (rc >= 0) {
+			raw_full = pst->prop[BATT_CHG_FULL];
+			if (raw_full == 0)
+				bcdev->cached_charge_full = 0;
+			else if (!(raw_full == SOC_PLACEHOLDER_FULL &&
+				   *charge_counter == SOC_PLACEHOLDER_COUNTER))
+				bcdev->cached_charge_full = raw_full;
+		}
+	}
+
+	raw_full = pst->prop[BATT_CHG_FULL];
+	if (raw_full == SOC_PLACEHOLDER_FULL &&
+	    *charge_counter == SOC_PLACEHOLDER_COUNTER)
+		*charge_full = raw_full;
+	else
+		*charge_full = bcdev->cached_charge_full ?
+			       bcdev->cached_charge_full : raw_full;
+}
+
+/*
+ * True when the battery channel is still answering with its power-on
+ * placeholders: an unseeded counter (or 4500/4600 mAh dummy tuple) plus the
+ * fixed 3.700 V. Temperature is a second confirmation when the ADSP answers it,
+ * so a real 3.700 V reading on a nearly empty pack (normal temperature) is
+ * still treated as a measurement.
+ */
+static bool battery_gauge_not_ready(struct battery_chg_dev *bcdev,
+				    struct psy_state *pst, u32 charge_full,
+				    u32 charge_counter)
+{
+	bool counter_placeholder;
+	u32 temp;
+
+	counter_placeholder =
+		battery_counter_unusable(charge_full, charge_counter) ||
+		(charge_full == SOC_PLACEHOLDER_FULL &&
+		 charge_counter == SOC_PLACEHOLDER_COUNTER);
+	if (!counter_placeholder)
+		return false;
+
+	if (read_property_id(bcdev, pst, BATT_VOLT_NOW) < 0)
+		return false;
+
+	if (pst->prop[BATT_VOLT_NOW] != SOC_PLACEHOLDER_UV)
+		return false;
+
+	if (read_property_id(bcdev, pst, BATT_TEMP) >= 0) {
+		temp = pst->prop[BATT_TEMP];
+		if (temp && temp != SOC_PLACEHOLDER_TEMP)
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * Coarse single-cell Li-ion OCV table, consulted only to replace an implausible
+ * boot reading. Deliberately conservative: it never returns a high value for a
+ * low voltage, and the caller only uses it above SOC_BOOT_GUARD_UV.
+ */
+static int battery_soc_from_voltage(u32 uv)
+{
+	static const struct {
+		u32 uv;
+		u8 soc;
+	} table[] = {
+		{ 4160000, 100 }, { 4100000, 92 }, { 4050000, 85 },
+		{ 4000000, 78 },  { 3960000, 73 },  { 3920000, 67 },
+		{ 3900000, 62 },  { 3870000, 55 },  { 3840000, 48 },
+		{ 3820000, 43 },  { 3800000, 40 },  { 3780000, 35 },
+		{ 3760000, 30 },  { 3740000, 27 },  { 3710000, 22 },
+		{ 3680000, 18 },  { 3640000, 13 },  { 3580000, 9 },
+		{ 3500000, 4 },
+	};
+	unsigned int i;
+
+	if (!uv)
+		return -1;
+
+	for (i = 0; i < ARRAY_SIZE(table); i++)
+		if (uv >= table[i].uv)
+			return table[i].soc;
+
+	return 0;
+}
+
+/*
+ * Replace a suspect low reading while the pack is clearly not empty.
+ *
+ * Returns the value to publish. *guarded is set when the reading was rejected,
+ * which tells the caller to keep the boot window open (or to hold the last
+ * value in steady state) instead of latching the placeholder.
+ */
+static int battery_soc_boot_guard(struct battery_chg_dev *bcdev,
+				  struct psy_state *pst, int soc,
+				  u32 charge_full, u32 charge_counter,
+				  bool is_charging, s64 now, bool *guarded)
+{
+	u32 uv, guard_uv;
+	int vsoc;
+
+	*guarded = false;
+
+	/*
+	 * The gauge is still starting: capacity, voltage and temperature are
+	 * all placeholders, so neither the 1% capacity nor an OCV guess from
+	 * 3.700 V means anything. The XM channel's soc_decimal cannot help
+	 * either -- it is only the fractional part of the pack's SOC (99 at
+	 * 41.99%), so it carries no level. Publish a provisional mid value and
+	 * keep the boot window open so the first real measurement replaces it.
+	 */
+	if (battery_gauge_not_ready(bcdev, pst, charge_full, charge_counter)) {
+		bcdev->gauge_not_ready = true;
+		*guarded = true;
+
+		pr_info_ratelimited("qti_battery_charger: gauge not ready (counter=%u, %u uV, %u mC), holding %d%%\n",
+				    charge_counter, pst->prop[BATT_VOLT_NOW],
+				    pst->prop[BATT_TEMP], SOC_HOLD_PCT);
+		return SOC_HOLD_PCT;
+	}
+	bcdev->gauge_not_ready = false;
+
+	if (soc > SOC_BOOT_SUSPECT_PCT)
+		return soc;
+
+	/*
+	 * On a charger in steady state a low reading is plausible; do not
+	 * second-guess it. During early boot or while still holding a
+	 * provisional pre-plug-in latch, however, the ADSP can report 1% while
+	 * VBAT/temp are already real; keep guarding suspect <= 5% readings
+	 * until real telemetry replaces the provisional latch.
+	 */
+	if (is_charging && bcdev->boot_stabilized && !bcdev->boot_provisional)
+		return soc;
+
+	/* Refresh voltage instead of trusting a stale cached value. */
+	if (!bcdev->last_volt_query_ns ||
+	    now - bcdev->last_volt_query_ns >= battery_soc_poll_ns(bcdev)) {
+		if (read_property_id(bcdev, pst, BATT_VOLT_NOW) < 0) {
+			/*
+			 * The voltage could not be verified, so a low capacity
+			 * reading cannot be told apart from the placeholder.
+			 * Hold instead of publishing 1% at boot; in steady
+			 * state *guarded makes the caller keep last_soc.
+			 */
+			if (bcdev->last_volt_query_ns)
+				bcdev->last_volt_query_ns = now;
+			bcdev->gauge_not_ready = !bcdev->boot_stabilized;
+			*guarded = true;
+			return bcdev->boot_stabilized ? soc : SOC_HOLD_PCT;
+		}
+		bcdev->last_volt_query_ns = now;
+	}
+	uv = pst->prop[BATT_VOLT_NOW];
+
+	/*
+	 * Zero voltage at boot means telemetry is not ready yet: hold
+	 * SOC_HOLD_PCT instead of leaking 1% to Android. Real empty cells
+	 * report ~3.0..3.4 V and are trusted as-is.
+	 */
+	if (!uv) {
+		if (!bcdev->boot_stabilized) {
+			bcdev->gauge_not_ready = true;
+			*guarded = true;
+			return SOC_HOLD_PCT;
+		}
+		return soc;
+	}
+
+	/*
+	 * While charging at boot, terminal VBAT sits above OCV by I*R drop.
+	 * Subtract a conservative 200 mV margin so a truly empty charging cell
+	 * still reports low while a charged cell beats SOC_BOOT_GUARD_UV.
+	 */
+	guard_uv = is_charging ? (uv > 200000 ? uv - 200000 : 0) : uv;
+	if (guard_uv < SOC_BOOT_GUARD_UV)
+		return soc;
+
+	vsoc = battery_soc_from_voltage(guard_uv);
+	if (vsoc <= soc)
+		return soc;
+
+	*guarded = true;
+	pr_info("qti_battery_charger: suspect low SOC (%d%%, counter=%u uAh, %u uV, chg=%d), using %d%%\n",
+		soc, charge_counter, uv, is_charging, vsoc);
+	return vsoc;
+}
+
+/*
+ * Some aftermarket fuel gauges do not implement the digest challenge used by
+ * the userspace batterysecret daemon: the ADSP echoes the 32-byte challenge
+ * back instead of returning a keyed HMAC, so the daemon can never set
+ * authentic=1. While authentic stays 0 the ADSP keeps the gauge in fail-safe
+ * and reports charge_full=0 / charge_counter=0, which makes the SOC unusable.
+ *
+ * Ask the ADSP to enable the gauge directly, but only while the counters
+ * still report that exact fail-safe signature (never on healthy telemetry)
+ * and at most once every AUTH_UNLOCK_RETRY_NS.
+ */
+static void battery_try_unlock_failsafe(struct battery_chg_dev *bcdev,
+					struct psy_state *pst,
+					u32 *charge_full, u32 *charge_counter)
+{
+	struct psy_state *xm_pst = &bcdev->psy_list[PSY_TYPE_XM];
+	s64 now = ktime_get_boottime_ns();
+	int rc;
+
+	if (bcdev->last_auth_unlock_ns &&
+	    now - bcdev->last_auth_unlock_ns < AUTH_UNLOCK_RETRY_NS)
+		return;
+
+	bcdev->last_auth_unlock_ns = now;
+
+	/*
+	 * When charge_full is populated (> 0) and only the counter is unseeded
+	 * during boot, verify authentic first so we only re-write 1 if the
+	 * ADSP gauge dropped/missed initialization. When both counters are 0,
+	 * the ADSP can still report authentic=1 while fail-safe is active, so
+	 * re-assert unconditionally.
+	 */
+	if (*charge_full > 0) {
+		rc = read_property_id(bcdev, xm_pst, XM_PROP_AUTHENTIC);
+		if (rc >= 0 && xm_pst->prop[XM_PROP_AUTHENTIC] == 1)
+			return;
+	}
+
+	rc = write_property_id(bcdev, xm_pst, XM_PROP_AUTHENTIC, 1);
+	if (rc < 0) {
+		pr_err_ratelimited("qti_battery_charger: fuel gauge unlock failed, rc=%d\n",
+				   rc);
+		return;
+	}
+
+	if (!bcdev->auth_unlock_logged) {
+		bcdev->auth_unlock_logged = true;
+		pr_warn("qti_battery_charger: fuel gauge digest unsupported, forcing authentic=1 (fail-safe recovery)\n");
+	}
+
+	/* Refresh the counters so this call can already report a real SOC */
+	rc = read_property_id(bcdev, pst, BATT_CHG_FULL);
+	if (rc >= 0 && pst->prop[BATT_CHG_FULL] > 0)
+		bcdev->cached_charge_full = pst->prop[BATT_CHG_FULL];
+
+	rc = read_property_id(bcdev, pst, BATT_CHG_COUNTER);
+	if (rc >= 0)
+		bcdev->cached_charge_counter = pst->prop[BATT_CHG_COUNTER];
+
+	*charge_full = bcdev->cached_charge_full;
+	*charge_counter = bcdev->cached_charge_counter;
+}
+
+static void battery_soc_boot_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(work,
+					struct battery_chg_dev, boot_soc_work.work);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	unsigned long flags;
+	s64 now;
+	int rc, raw_soc, fallback_soc, target_soc;
+	u32 charge_full, charge_counter, max_valid_counter;
+	bool is_charging, is_failsafe_100, is_failsafe_low, gauge_failsafe;
+	bool is_failsafe_chg, should_lock = false;
+	bool guarded = false, was_not_ready;
+	unsigned int retry_delay_ms = 4000;
+
+	if (!bcdev->use_charge_counter_soc_calib)
+		return;
+
+	/* All GLINK reads happen OUTSIDE the spinlock */
+	now = ktime_get_boottime_ns();
+	was_not_ready = bcdev->gauge_not_ready;
+
+	battery_soc_refresh_counters(bcdev, pst, now, &charge_full,
+				     &charge_counter);
+
+	/* 3. Rate-limit reading BATT_CAPACITY over GLINK (at most once every 5s) */
+	if (!bcdev->last_capacity_query_ns ||
+	    (now - bcdev->last_capacity_query_ns >= battery_soc_poll_ns(bcdev))) {
+		rc = read_property_id(bcdev, pst, BATT_CAPACITY);
+		if (rc >= 0) {
+			bcdev->last_capacity_query_ns = now;
+			bcdev->cached_capacity = pst->prop[BATT_CAPACITY];
+		} else if (bcdev->last_capacity_query_ns) {
+			bcdev->last_capacity_query_ns = now;
+		}
+	}
+#if defined(CONFIG_BQ_FUEL_GAUGE)
+	fallback_soc = (bcdev->last_capacity_query_ns ? bcdev->cached_capacity : pst->prop[BATT_CAPACITY]) / 100;
+#else
+	fallback_soc = DIV_ROUND_CLOSEST(bcdev->last_capacity_query_ns ? bcdev->cached_capacity : pst->prop[BATT_CAPACITY], 100);
+#endif
+
+	/* A corrupt ADSP capacity must never reach the display */
+	fallback_soc = clamp_t(int, fallback_soc, 0, 100);
+
+	if (!bcdev->boot_stabilized &&
+	    pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_UNKNOWN)
+		read_property_id(bcdev, pst, BATT_STATUS);
+
+	is_charging = (pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_CHARGING ||
+		       pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_FULL ||
+		       bcdev->psy_list[PSY_TYPE_USB].prop[USB_ONLINE]);
+
+	/* Zero counters or boot-time unseeded low SOC mean the gauge may still be locked */
+	if ((charge_full == 0 && charge_counter == 0) ||
+	    (!bcdev->boot_stabilized && fallback_soc <= SOC_BOOT_SUSPECT_PCT &&
+	     battery_counter_unusable(charge_full, charge_counter)))
+		battery_try_unlock_failsafe(bcdev, pst, &charge_full,
+					    &charge_counter);
+
+	/* Allow +5% float headroom when fully charged, clamped to 100% */
+	max_valid_counter = charge_full + (charge_full / 20);
+	gauge_failsafe = (charge_full == 0 && charge_counter == 0);
+	is_failsafe_100 = (!is_charging && fallback_soc >= 100 &&
+			   (charge_counter == 0 || charge_counter > max_valid_counter));
+	is_failsafe_low = (!is_charging && fallback_soc > 0 && gauge_failsafe);
+	is_failsafe_chg = (is_charging && gauge_failsafe &&
+			   (fallback_soc >= 100 || fallback_soc <= SOC_BOOT_SUSPECT_PCT));
+
+	/*
+	 * Calculate raw Coulomb-counter SOC with calibration sanity check.
+	 * If charge_counter has not yet restored state (e.g. unseeded reset value
+	 * yielding raw_soc <= 5% while PMIC OCV fallback_soc is healthy > 15%),
+	 * or if fallback_soc is not yet valid (> 0), discard raw_soc as uncalibrated.
+	 * Only allow +5% float headroom when actively connected to a charger.
+	 * While discharging, reject uncalibrated counter overflow (> charge_full).
+	 */
+	if (!battery_counter_unusable(charge_full, charge_counter) &&
+	    charge_counter <= max_valid_counter) {
+		raw_soc = DIV_ROUND_CLOSEST_ULL((u64)charge_counter * 100, charge_full);
+		raw_soc = clamp_t(int, raw_soc, 0, 100);
+	} else {
+		raw_soc = -1;
+	}
+
+	target_soc = battery_soc_blend(raw_soc, fallback_soc);
+
+	target_soc = battery_soc_boot_guard(bcdev, pst, target_soc,
+					    charge_full, charge_counter,
+					    is_charging, now, &guarded);
+
+	spin_lock_irqsave(&bcdev->soc_lock, flags);
+	if (bcdev->boot_stabilized) {
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return;
+	}
+	if (gauge_failsafe)
+		bcdev->failsafe_recovering = true;
+
+	/* Check verified dead battery at boot (discharging, 0%/0% confirmed twice) */
+	if (!is_charging && target_soc == 0 && fallback_soc == 0) {
+		bcdev->boot_zero_count++;
+		if (bcdev->boot_zero_count >= 2) {
+			bcdev->last_soc = 0;
+			bcdev->last_change_ns = now;
+			bcdev->boot_stabilized = true;
+			should_lock = true;
+			pr_info("qti_battery_charger: verified dead battery at boot (0%%)\n");
+		}
+	} else {
+		bcdev->boot_zero_count = 0;
+	}
+
+	/*
+	 * A rejected placeholder must not be latched: keep the window open and
+	 * retry, then latch the estimate once and let the one-shot provisional
+	 * correction take over when real telemetry arrives.
+	 */
+	if (guarded && now < SOC_BOOT_GUARD_NS) {
+		if (!delayed_work_pending(&bcdev->boot_soc_work))
+			schedule_delayed_work(&bcdev->boot_soc_work,
+					      msecs_to_jiffies(1000));
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return;
+	}
+
+	if (guarded && !should_lock) {
+		bcdev->last_soc = target_soc;
+		bcdev->last_change_ns = now;
+		bcdev->boot_stabilized = true;
+		bcdev->boot_provisional = true;
+		should_lock = true;
+		pr_warn("qti_battery_charger: gauge still invalid after %lld ms, provisional SOC %d%%\n",
+			ktime_to_ms(now), target_soc);
+	}
+
+	if (!should_lock) {
+		/*
+		 * If telemetry is unready (fallback_soc <= 0) or stuck in ADSP fail-safe
+		 * (is_failsafe_100/is_failsafe_low/is_failsafe_chg), do not count sample
+		 * or latch boot_highest_soc.
+		 */
+		if (raw_soc < 0 &&
+		    (fallback_soc <= 0 || is_failsafe_100 || is_failsafe_low || is_failsafe_chg) &&
+		    now < BOOT_STABILIZE_WINDOW_NS) {
+			if (is_failsafe_100 || is_failsafe_low || is_failsafe_chg)
+				pr_warn_ratelimited("qti_battery_charger: ADSP fail-safe active (cc=%u, fallback=%d%%); retrying\n",
+						    charge_counter, fallback_soc);
+			if (!delayed_work_pending(&bcdev->boot_soc_work))
+				schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(1000));
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return;
+		}
+
+		/*
+		 * If 15s window expired without any valid sample ever arriving
+		 * (boot_highest_soc remains -1), do NOT lock boot_stabilized at 0% or 100%.
+		 * Apply progressive backoff (5s up to 60s, then 30s) to eliminate wakeups.
+		 */
+		if (now >= BOOT_STABILIZE_WINDOW_NS && bcdev->boot_highest_soc < 0 &&
+		    raw_soc < 0 &&
+		    (fallback_soc <= 0 || is_failsafe_100 || is_failsafe_low || is_failsafe_chg)) {
+			unsigned int failsafe_delay_ms = (now < (60 * NSEC_PER_SEC)) ? 5000 : 30000;
+			if (!delayed_work_pending(&bcdev->boot_soc_work))
+				schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(failsafe_delay_ms));
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return;
+		}
+
+		bcdev->boot_samples++;
+		if (raw_soc >= 0)
+			bcdev->boot_counter_soc = target_soc;
+		if (target_soc > bcdev->boot_highest_soc)
+			bcdev->boot_highest_soc = target_soc;
+
+		if (bcdev->boot_samples >= 3 ||
+		    (now >= BOOT_STABILIZE_WINDOW_NS &&
+		     (bcdev->boot_samples >= 2 || raw_soc >= 0)) ||
+		    (is_charging && !gauge_failsafe &&
+		     (raw_soc >= 0 || target_soc > SOC_BOOT_SUSPECT_PCT))) {
+			bcdev->last_soc = clamp_t(int, battery_boot_soc(bcdev), 0, 100);
+			bcdev->last_change_ns = now;
+			bcdev->boot_stabilized = true;
+			if (!gauge_failsafe)
+				bcdev->failsafe_recovering = false;
+			should_lock = true;
+			pr_info("qti_battery_charger: boot SOC stabilized at %d%% (samples=%d, elapsed=%lld ms)\n",
+				bcdev->last_soc, bcdev->boot_samples, ktime_to_ms(now));
+		} else {
+			if (raw_soc < 0)
+				retry_delay_ms = 1000;
+			if (!delayed_work_pending(&bcdev->boot_soc_work))
+				schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(retry_delay_ms));
+		}
+	}
+	spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+
+	if ((should_lock || (was_not_ready && !bcdev->gauge_not_ready)) &&
+	    pst->psy)
+		power_supply_changed(pst->psy);
+}
+
+static int battery_soc_from_charge_counter(struct battery_chg_dev *bcdev,
+					      struct psy_state *pst,
+					      int fallback_soc)
+{
+	u32 charge_full, charge_counter, max_valid_counter;
+	int raw_soc, target_soc;
+	bool is_charging, is_failsafe_100, is_failsafe_low, gauge_failsafe;
+	bool is_failsafe_chg, recovered = false, guarded = false;
+	unsigned long flags;
+	s64 now, elapsed;
+
+	if (!bcdev->use_charge_counter_soc_calib)
+		return fallback_soc;
+
+	/* A corrupt ADSP capacity must never reach the display */
+	fallback_soc = clamp_t(int, fallback_soc, 0, 100);
+
+	now = ktime_get_boottime_ns();
+
+	battery_soc_refresh_counters(bcdev, pst, now, &charge_full,
+				     &charge_counter);
+
+	/* 3. Determine if charging or discharging */
+	if (!bcdev->boot_stabilized &&
+	    pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_UNKNOWN)
+		read_property_id(bcdev, pst, BATT_STATUS);
+
+	is_charging = (pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_CHARGING ||
+		       pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_FULL ||
+		       bcdev->psy_list[PSY_TYPE_USB].prop[USB_ONLINE]);
+
+	/* Zero counters or boot-time unseeded low SOC mean the gauge may still be locked */
+	if ((charge_full == 0 && charge_counter == 0) ||
+	    (!bcdev->boot_stabilized && fallback_soc <= SOC_BOOT_SUSPECT_PCT &&
+	     battery_counter_unusable(charge_full, charge_counter)))
+		battery_try_unlock_failsafe(bcdev, pst, &charge_full,
+					    &charge_counter);
+
+	/* Allow +5% float headroom when fully charged, clamped to 100% */
+	max_valid_counter = charge_full + (charge_full / 20);
+	is_failsafe_100 = (!is_charging && fallback_soc >= 100 &&
+			   (charge_counter == 0 || charge_counter > max_valid_counter));
+	gauge_failsafe = (charge_full == 0 && charge_counter == 0);
+	is_failsafe_low = (!is_charging && fallback_soc > 0 && gauge_failsafe);
+	is_failsafe_chg = (is_charging && gauge_failsafe &&
+			   (fallback_soc >= 100 || fallback_soc <= SOC_BOOT_SUSPECT_PCT));
+
+	/*
+	 * Calculate raw Coulomb-counter SOC; battery_soc_blend() then prefers it
+	 * over the fused ADSP estimate. An unusable counter (fail-safe, unseeded
+	 * after reset) is reported as raw_soc < 0 instead of being coerced to a
+	 * percentage, so it can never win.
+	 */
+	if (!battery_counter_unusable(charge_full, charge_counter) &&
+	    charge_counter <= max_valid_counter) {
+		raw_soc = DIV_ROUND_CLOSEST_ULL((u64)charge_counter * 100, charge_full);
+		raw_soc = clamp_t(int, raw_soc, 0, 100);
+	} else {
+		raw_soc = -1;
+	}
+
+	target_soc = battery_soc_blend(raw_soc, fallback_soc);
+
+	/*
+	 * Reject a placeholder low reading before it can move the display; see
+	 * the SOC_BOOT_GUARD_* comment. Cheap unless the value is suspect.
+	 */
+	target_soc = battery_soc_boot_guard(bcdev, pst, target_soc,
+					    charge_full, charge_counter,
+					    is_charging, now, &guarded);
+
+	/* 5. State machine under soc_lock */
+	spin_lock_irqsave(&bcdev->soc_lock, flags);
+
+	if (gauge_failsafe) {
+		bcdev->failsafe_recovering = true;
+	} else if (bcdev->failsafe_recovering && charge_full > 0 && !guarded &&
+		   !is_failsafe_100 && !is_failsafe_low && !is_failsafe_chg &&
+		   !(raw_soc < 0 &&
+		     (target_soc == 0 || target_soc >= 100 ||
+		      (is_charging && target_soc <= SOC_BOOT_SUSPECT_PCT)))) {
+		if (bcdev->boot_stabilized)
+			recovered = true;
+		bcdev->failsafe_recovering = false;
+	}
+
+	if (!bcdev->boot_stabilized) {
+		/*
+		 * Charger connected at boot with valid (non-placeholder)
+		 * telemetry: immediately short-circuit to steady-state.
+		 * Never latch an unverified suspect low SOC (<= 5% with
+		 * unusable counter) on sample #1.
+		 */
+		if (is_charging && target_soc > 0 && !gauge_failsafe &&
+		    !guarded &&
+		    (raw_soc >= 0 || target_soc > SOC_BOOT_SUSPECT_PCT)) {
+			bcdev->last_soc = target_soc;
+			bcdev->last_change_ns = now;
+			bcdev->boot_stabilized = true;
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			pr_info("qti_battery_charger: boot on charger, latched SOC: %d%%\n", bcdev->last_soc);
+			return target_soc;
+		}
+
+		/* Check verified dead battery at boot (discharging, 0%/0% confirmed twice) */
+		if (!is_charging && target_soc == 0 && fallback_soc == 0) {
+			bcdev->boot_zero_count++;
+			if (bcdev->boot_zero_count >= 2) {
+				bcdev->last_soc = 0;
+				bcdev->last_change_ns = now;
+				bcdev->boot_stabilized = true;
+				spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+				pr_info("qti_battery_charger: confirmed dead battery at boot (0%%)\n");
+				return 0;
+			}
+		} else {
+			bcdev->boot_zero_count = 0;
+		}
+
+		/*
+		 * A rejected placeholder must not be latched: keep the window open
+		 * and retry, then latch the estimate once and let the one-shot
+		 * provisional correction take over when real telemetry arrives.
+		 */
+		if (guarded && now < SOC_BOOT_GUARD_NS) {
+			if (!delayed_work_pending(&bcdev->boot_soc_work))
+				schedule_delayed_work(&bcdev->boot_soc_work,
+						      msecs_to_jiffies(1000));
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return target_soc;
+		}
+
+		if (guarded) {
+			bcdev->last_soc = target_soc;
+			bcdev->last_change_ns = now;
+			bcdev->boot_stabilized = true;
+			bcdev->boot_provisional = true;
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			pr_warn("qti_battery_charger: gauge still invalid after %lld ms, provisional SOC %d%%\n",
+				ktime_to_ms(now), target_soc);
+			return target_soc;
+		}
+
+		/*
+		 * If telemetry is unready (fallback_soc <= 0) or stuck in ADSP fail-safe
+		 * (is_failsafe_100/is_failsafe_low/is_failsafe_chg), do NOT latch
+		 * boot_highest_soc to 0 or 100. Return fallback_soc directly and let
+		 * boot_soc_work retry until valid telemetry arrives.
+		 */
+		if (raw_soc < 0 &&
+		    (fallback_soc <= 0 || is_failsafe_100 || is_failsafe_low || is_failsafe_chg) &&
+		    now < BOOT_STABILIZE_WINDOW_NS) {
+			if (is_failsafe_100 || is_failsafe_low || is_failsafe_chg)
+				pr_warn_ratelimited("qti_battery_charger: ADSP fail-safe active (cc=%u, fallback=%d%%); retrying\n",
+						    charge_counter, fallback_soc);
+			if (!delayed_work_pending(&bcdev->boot_soc_work))
+				schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(1000));
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return fallback_soc;
+		}
+
+		/*
+		 * If 15s window expired without any valid sample ever arriving
+		 * (boot_highest_soc remains -1), do NOT lock boot_stabilized at 0% or 100%.
+		 * Apply progressive backoff (5s up to 60s, then 30s) and return live fallback_soc.
+		 */
+		if (now >= BOOT_STABILIZE_WINDOW_NS && bcdev->boot_highest_soc < 0 &&
+		    raw_soc < 0 &&
+		    (fallback_soc <= 0 || is_failsafe_100 || is_failsafe_low || is_failsafe_chg)) {
+			unsigned int failsafe_delay_ms = (now < (60 * NSEC_PER_SEC)) ? 5000 : 30000;
+			if (!delayed_work_pending(&bcdev->boot_soc_work))
+				schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(failsafe_delay_ms));
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return fallback_soc;
+		}
+
+		bcdev->boot_samples++;
+		if (raw_soc >= 0)
+			bcdev->boot_counter_soc = target_soc;
+		if (target_soc > bcdev->boot_highest_soc)
+			bcdev->boot_highest_soc = target_soc;
+
+		/* Check if window has elapsed or enough samples collected */
+		if (bcdev->boot_samples >= 3 ||
+		    (now >= BOOT_STABILIZE_WINDOW_NS &&
+		     (bcdev->boot_samples >= 2 || raw_soc >= 0))) {
+			bcdev->last_soc = clamp_t(int, battery_boot_soc(bcdev), 0, 100);
+			bcdev->last_change_ns = now;
+			bcdev->boot_stabilized = true;
+			pr_info("qti_battery_charger: boot window ended, locked SOC: %d%%\n", bcdev->last_soc);
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return bcdev->last_soc;
+		}
+
+		if (!delayed_work_pending(&bcdev->boot_soc_work))
+			schedule_delayed_work(&bcdev->boot_soc_work,
+					      msecs_to_jiffies(raw_soc < 0 ? 1000 : 4000));
+
+		/* Organic userspace query during boot window returns the best
+		 * sample so far: the counter as soon as it is usable. */
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return battery_boot_soc(bcdev);
+	}
+
+	/*
+	 * The gauge just came back from ADSP fail-safe. The smoothed value is
+	 * still pinned at the fail-safe reading (usually 1%), so resync instead
+	 * of ramp-stepping (which would need hours to climb back).
+	 */
+	if (recovered) {
+		if (!guarded)
+			bcdev->boot_provisional = false;
+		bcdev->auth_unlock_logged = false;
+		bcdev->last_soc = target_soc;
+		bcdev->last_change_ns = now;
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		pr_info("qti_battery_charger: fuel gauge recovered, resync SOC to %d%%\n",
+			target_soc);
+		return target_soc;
+	}
+
+	/* 6. Critical empty override (steady-state):
+	 * ONLY pass 0% through immediately if the device is DISCHARGING,
+	 * previously was already near empty (<= 2%), and BOTH target_soc
+	 * and fallback_soc confirm 0%.
+	 * NEVER force 0% while charging (which caused the 'reset to 0% at 5%' bug)!
+	 */
+	if (!is_charging && target_soc == 0 && fallback_soc == 0 && bcdev->last_soc <= 2) {
+		bcdev->last_soc = 0;
+		bcdev->last_change_ns = now;
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return 0;
+	}
+
+	elapsed = now - bcdev->last_change_ns;
+
+	/*
+	 * A rejected low reading in steady state freezes the display instead of
+	 * walking it down to the placeholder; the value resumes from real
+	 * telemetry once the gauge answers again.
+	 */
+	if (guarded) {
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return bcdev->last_soc;
+	}
+
+	/*
+	 * One-shot correction of a provisional boot latch: replace the
+	 * hold/OCV estimate with real telemetry in either direction as soon as
+	 * an unguarded measurement arrives, but never overwrite it with a
+	 * fail-safe reading or an unseeded suspect low SOC on charger plug-in.
+	 */
+	if (bcdev->boot_provisional) {
+		if ((is_charging && raw_soc < 0 &&
+		     target_soc <= SOC_BOOT_SUSPECT_PCT) ||
+		    is_failsafe_100 || is_failsafe_low || is_failsafe_chg) {
+			spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+			return bcdev->last_soc;
+		}
+		bcdev->last_soc = target_soc;
+		bcdev->last_change_ns = now;
+		bcdev->boot_provisional = false;
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		pr_info("qti_battery_charger: provisional boot SOC corrected to %d%%\n",
+			target_soc);
+		return target_soc;
+	}
+
+	/*
+	 * Charge termination: as soon as the counter and the charger agree that
+	 * the pack is full, walk the reported value up to 100%. Closing the
+	 * last points through the same one-per-step smoother as the rest of the
+	 * curve keeps the UI monotonic, while never stopping short: without this
+	 * the Coulomb ratio is capped by charge_full (design capacity), so an aged
+	 * or replacement cell plateaus a few points short and only reaches 100%
+	 * after a reboot.
+	 */
+	if (is_charging && (target_soc >= SOC_FULL_PCT ||
+			    pst->prop[BATT_STATUS] == POWER_SUPPLY_STATUS_FULL)) {
+		battery_soc_step(bcdev, 100, MIN_CHARGE_STEP_NS, now);
+		target_soc = clamp_t(int, bcdev->last_soc, 0, 100);
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return target_soc;
+	}
+
+	/*
+	 * Deep sleep resync: after a long suspend the cell is rested, so the
+	 * gauge value replays trustworthily again. Two guards keep this from
+	 * reintroducing the artifacts the smoother exists to hide:
+	 *  - only jump on a disagreement larger than the resync margin, so a
+	 *    stale timestamp cannot push a few points through;
+	 *  - while discharging only ever resync downwards. The gauge recovering
+	 *    upwards after a rest is physically reasonable but reads as the
+	 *    "10% became 13% while idle" bug, and there is no charging input to
+	 *    explain it.
+	 */
+	if (elapsed > SLEEP_RESET_INTERVAL_NS &&
+	    abs(target_soc - bcdev->last_soc) >= SOC_RESYNC_PCT &&
+	    (is_charging || target_soc < bcdev->last_soc)) {
+		bcdev->last_soc = target_soc;
+		bcdev->last_change_ns = now;
+		spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+		return target_soc;
+	}
+
+	/* 8. Steady-state monotonic smoother. A read that is already at the
+	 * target still consumes its time so idle intervals cannot bank up; a
+	 * read whose target is on the forbidden side is left alone so the
+	 * resync below still sees the true time since the last change. */
+	if (is_charging) {
+		if (target_soc >= bcdev->last_soc)
+			battery_soc_step(bcdev, target_soc,
+					 MIN_CHARGE_STEP_NS, now);
+	} else {
+		if (target_soc <= bcdev->last_soc)
+			battery_soc_step(bcdev, target_soc,
+					 MIN_DISCHARGE_STEP_NS, now);
+	}
+
+	target_soc = clamp_t(int, bcdev->last_soc, 0, 100);
+	spin_unlock_irqrestore(&bcdev->soc_lock, flags);
+
+	return target_soc;
 }
 
 #ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
@@ -1975,7 +3054,25 @@ static int battery_psy_get_prop(struct power_supply *psy,
 	if (prop_id < 0)
 		return prop_id;
 
-	rc = read_property_id(bcdev, pst, prop_id);
+	if (prop == POWER_SUPPLY_PROP_CAPACITY) {
+		s64 now = ktime_get_boottime_ns();
+
+		rc = 0;
+		/* Rate-limit reading BATT_CAPACITY over GLINK (5s, 1s while starting) */
+		if (!bcdev->last_capacity_query_ns ||
+		    (now - bcdev->last_capacity_query_ns >= battery_soc_poll_ns(bcdev))) {
+			rc = read_property_id(bcdev, pst, prop_id);
+			if (rc >= 0) {
+				bcdev->last_capacity_query_ns = now;
+				bcdev->cached_capacity = pst->prop[prop_id];
+			} else if (bcdev->last_capacity_query_ns) {
+				bcdev->last_capacity_query_ns = now;
+				rc = 0;
+			}
+		}
+	} else {
+		rc = read_property_id(bcdev, pst, prop_id);
+	}
 	if (rc < 0)
 		return rc;
 
@@ -1985,10 +3082,12 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 #if defined(CONFIG_BQ_FUEL_GAUGE)
-		pval->intval = pst->prop[prop_id] / 100;
+		pval->intval = (bcdev->last_capacity_query_ns ? bcdev->cached_capacity : pst->prop[prop_id]) / 100;
 #else
-		pval->intval = DIV_ROUND_CLOSEST(pst->prop[prop_id], 100);
+		pval->intval = DIV_ROUND_CLOSEST(bcdev->last_capacity_query_ns ? bcdev->cached_capacity : pst->prop[prop_id], 100);
 #endif
+		pval->intval = battery_soc_from_charge_counter(bcdev, pst,
+						      pval->intval);
 		/*if (IS_ENABLED(CONFIG_QTI_PMIC_GLINK_CLIENT_DEBUG) &&
 		   (bcdev->fake_soc >= 0 && bcdev->fake_soc <= 100))
 			pval->intval = bcdev->fake_soc;*/
@@ -2020,6 +3119,11 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->intval = min_t(u64, (u64)pst->prop[prop_id] * 60, 65535);
 		break;
 #endif
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		if (pst->prop[prop_id] > 0)
+			bcdev->cached_charge_full = pst->prop[prop_id];
+		pval->intval = pst->prop[prop_id];
+		break;
 	default:
 		pval->intval = pst->prop[prop_id];
 		break;
@@ -2046,8 +3150,6 @@ static int battery_psy_set_prop(struct power_supply *psy,
 	default:
 		return -EINVAL;
 	}
-
-	return 0;
 }
 
 static int battery_psy_prop_is_writeable(struct power_supply *psy,
@@ -2124,17 +3226,23 @@ static int power_supply_read_temp(struct thermal_zone_device *tzd,
 
 	time_now = ktime_get();
 	delta = ktime_ms_delta(time_now, last_read_time);
-	if(delta < 5000){
+	if (last_read_time && delta < 5000) {
 		batt_temp = last_temp;
 	} else {
 		rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
-		batt_temp = pst->prop[XM_PROP_THERMAL_TEMP];
-		last_temp = batt_temp;
-		last_read_time = time_now;
+		if (rc < 0) {
+			if (!last_read_time)
+				return rc;
+			batt_temp = last_temp;
+		} else {
+			batt_temp = (s32)pst->prop[XM_PROP_THERMAL_TEMP];
+			last_temp = batt_temp;
+			last_read_time = time_now;
+		}
 	}
 
 	*temp = batt_temp * 1000;
-	pr_err("batt_thermal temp:%d ,delta:%ld blank_state=%d chg_type=%s tl:=%d  ffc:=%d, pd_verifed:=%d\n",
+	pr_debug("batt_thermal temp:%d ,delta:%lld blank_state=%d chg_type=%s tl:=%d  ffc:=%d, pd_verifed:=%d\n",
 		batt_temp, delta, bcdev->blank_state,
 		get_usb_type_name(pst->prop[XM_PROP_REAL_TYPE]),
 		bcdev->curr_thermal_level, pst->prop[XM_PROP_FASTCHGMODE], pst->prop[XM_PROP_PD_VERIFED]);
@@ -2167,6 +3275,9 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
 #if defined(CONFIG_BQ_FUEL_GAUGE)
 	psy->tzd = thermal_zone_device_register(psy->desc->name,
 					0, 0, psy, &psy_tzd_ops, NULL, 0, 0);
+	if (IS_ERR(psy->tzd))
+		pr_warn("Failed to register battery thermal zone, rc=%ld\n",
+			PTR_ERR(psy->tzd));
 #endif
 
 	bcdev->psy_list[PSY_TYPE_USB].psy =
@@ -2192,7 +3303,7 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work,
 					struct battery_chg_dev, subsys_up_work);
-	int rc;
+	int rc, retries;
 
 	battery_chg_notify_enable(bcdev);
 
@@ -2203,12 +3314,54 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 */
 	msleep(200);
 
-	if (bcdev->last_fcc_ua) {
-		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->last_fcc_ua);
+	/*
+	 * Initialize battery authentication immediately upon GLINK link establishment.
+	 * Retry briefly if the ADSP fuel gauge service isn't accepting writes yet.
+	 */
+	for (retries = 0; retries < 3; retries++) {
+		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+				       XM_PROP_AUTHENTIC, 1);
+		if (rc >= 0)
+			break;
+		msleep(200);
+	}
+	if (rc < 0)
+		pr_warn("qti_battery_charger: early authentic=1 write failed, rc=%d\n",
+			rc);
+
+	/*
+	 * Schedule boot_soc_work proactively at GLINK link-up so the driver
+	 * starts verifying/unlocking the gauge and collecting boot samples before
+	 * Android healthd/BatteryService polls POWER_SUPPLY_PROP_CAPACITY.
+	 */
+	if (bcdev->use_charge_counter_soc_calib &&
+	    !bcdev->boot_stabilized && !delayed_work_pending(&bcdev->boot_soc_work))
+		schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(1000));
+
+	/*
+	 * Query hardware max charge current after GLINK link-up if it reports a
+	 * real microamp ceiling (>= 100 mA), updating the DT fallback used by
+	 * charging_enabled / restrict_chg / restrict_cur.
+	 */
+	rc = read_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
+			      BATT_CHG_CTRL_LIM_MAX);
+	if (rc >= 0 &&
+	    bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX] >= 100000) {
+		u32 max_fcc = bcdev->psy_list[PSY_TYPE_BATTERY].prop[BATT_CHG_CTRL_LIM_MAX];
+
+		bcdev->thermal_fcc_ua = max_fcc;
+		if (bcdev->thermal_levels)
+			bcdev->thermal_levels[0] = max_fcc;
+	}
+
+	if (bcdev->last_fcc_ua || bcdev->restrict_chg_en) {
+		u32 target_fcc = bcdev->restrict_chg_en ?
+				 bcdev->restrict_fcc_ua : bcdev->last_fcc_ua;
+
+		rc = __battery_psy_set_charge_current(bcdev, target_fcc);
 		if (rc < 0)
 			pr_err("Failed to set FCC (%u uA), rc=%d\n",
-				bcdev->last_fcc_ua, rc);
+				target_fcc, rc);
 	}
 
 	if (bcdev->usb_icl_ua) {
@@ -2582,16 +3735,19 @@ static ssize_t restrict_chg_store(struct class *c, struct class_attribute *attr,
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	int rc;
-	bool val;
+	bool val, prev;
 
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	prev = bcdev->restrict_chg_en;
 	bcdev->restrict_chg_en = val;
 	rc = __battery_psy_set_charge_current(bcdev, bcdev->restrict_chg_en ?
 			bcdev->restrict_fcc_ua : bcdev->thermal_fcc_ua);
-	if (rc < 0)
+	if (rc < 0) {
+		bcdev->restrict_chg_en = prev;
 		return rc;
+	}
 
 	return count;
 }
@@ -2875,32 +4031,37 @@ static ssize_t charging_enabled_store(struct class *c,
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
 	int rc;
-	bool val;
+	bool val, prev_en;
+	u32 prev_fcc;
 
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
+	prev_en = bcdev->restrict_chg_en;
+	prev_fcc = bcdev->restrict_fcc_ua;
+
 	if (val) {
 		/*
-		 * Enable charging, i.e. set the restricted current back to
-		 * the thermal limit and unset the restriction boolean flag.
+		 * Enable charging, i.e. clear the restriction before writing
+		 * so __battery_psy_set_charge_current() does not clamp to 0.
 		 */
-		rc = __battery_psy_set_charge_current(bcdev,
-				bcdev->thermal_fcc_ua);
-		if (rc < 0)
-			return rc;
 		bcdev->restrict_fcc_ua = bcdev->thermal_fcc_ua;
 		bcdev->restrict_chg_en = 0;
+		rc = __battery_psy_set_charge_current(bcdev,
+				bcdev->thermal_fcc_ua);
 	} else {
 		/*
 		 * Disable charging, i.e. set the restricted current to zero
 		 * and set the restriction boolean flag.
 		 */
-		rc = __battery_psy_set_charge_current(bcdev, 0 /* 0 uA */);
-		if (rc < 0)
-			return rc;
 		bcdev->restrict_fcc_ua = 0;
 		bcdev->restrict_chg_en = 1;
+		rc = __battery_psy_set_charge_current(bcdev, 0 /* 0 uA */);
+	}
+	if (rc < 0) {
+		bcdev->restrict_fcc_ua = prev_fcc;
+		bcdev->restrict_chg_en = prev_en;
+		return rc;
 	}
 
 	return count;
@@ -3018,6 +4179,7 @@ static ssize_t verify_digest_show(struct class *c,
 	if (rc < 0)
 		return rc;
 
+	buf[0] = '\0';
 	for (i = 0; i < BATTERY_DIGEST_LEN; i++) {
 		memset(digest_buf, 0, sizeof(digest_buf));
 		snprintf(digest_buf, sizeof(digest_buf) - 1, "%02x", bcdev->digest[i]);
@@ -3133,6 +4295,16 @@ static int battery_chg_ship_mode(struct notifier_block *nb, unsigned long code,
 	return NOTIFY_DONE;
 }
 
+static void battery_chg_cancel_all_works(struct battery_chg_dev *bcdev)
+{
+	cancel_delayed_work_sync(&bcdev->boot_soc_work);
+	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
+	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
+	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_work_sync(&bcdev->fb_notifier_work);
+	cancel_work_sync(&bcdev->subsys_up_work);
+}
+
 static int battery_chg_shutdown(struct notifier_block *nb, unsigned long code,
 		void *unused)
 {
@@ -3141,15 +4313,18 @@ static int battery_chg_shutdown(struct notifier_block *nb, unsigned long code,
 						     shutdown_notifier);
 	int rc;
 
+	cancel_delayed_work_sync(&bcdev->boot_soc_work);
+
 	msg.hdr.owner = MSG_OWNER_BC;
 	msg.hdr.type = MSG_TYPE_REQ_RESP;
 	msg.hdr.opcode = BC_SHUTDOWN_REQ_SET;
 
 	if (code == SYS_POWER_OFF || code == SYS_RESTART) {
+		battery_chg_cancel_all_works(bcdev);
 		pr_err("start adsp shutdown\n");
 		rc = battery_chg_write(bcdev, &msg, sizeof(msg));
 		if (rc < 0)
-			pr_emerg("Failed to write ship mode: %d\n", rc);
+			pr_emerg("Failed to write shutdown req: %d\n", rc);
 	}
 
 	return NOTIFY_DONE;
@@ -3207,9 +4382,21 @@ static ssize_t authentic_store(struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	pr_err("authentic_store: %d\n", val);
+	/*
+	 * Third-party and replacement batteries may not implement the proprietary
+	 * Xiaomi challenge-response HMAC digest. In that case, vendor batterysecret
+	 * daemon writes 0 here when HMAC verification fails.
+	 * NEVER forward a de-authentication (0) to the ADSP, which drops the
+	 * fuel gauge into fail-safe (0mAh / 1% SOC). Always ensure the gauge
+	 * remains authentic=1 so that no userspace patch or module is required.
+	 */
+	if (!val)
+		pr_warn_ratelimited("authentic_store: userspace requested authentic=0, forcing 1 to prevent ADSP fail-safe lock\n");
+	else
+		pr_info("authentic_store: %d\n", val);
+
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
-				XM_PROP_AUTHENTIC, val);
+				XM_PROP_AUTHENTIC, 1);
 	if (rc < 0)
 		return rc;
 
@@ -3278,10 +4465,13 @@ static ssize_t slave_authentic_store(struct class *c,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	pr_err("slave_authentic_store: %d\n", val);
+	if (!val)
+		pr_warn_ratelimited("slave_authentic_store: userspace requested slave_authentic=0, forcing 1\n");
+	else
+		pr_info("slave_authentic_store: %d\n", val);
 
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
-				XM_PROP_SLAVE_AUTHENTIC, val);
+				XM_PROP_SLAVE_AUTHENTIC, 1);
 	if (rc < 0)
 		return rc;
 
@@ -3933,7 +5123,7 @@ static ssize_t bt_transfer_start_store(struct class *c,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	int rc;
+	int rc = 0;
 	int val;
 
 	if (kstrtoint(buf, 10, &val))
@@ -3956,7 +5146,7 @@ static ssize_t bt_transfer_start_store(struct class *c,
 			break;
 	}
 
-	return count;
+	return rc < 0 ? rc : count;
 }
 
 static ssize_t bt_transfer_start_show(struct class *c,
@@ -4754,11 +5944,10 @@ static void usbpd_sha256_bitswap32(unsigned int *array, int len)
 }
 
 
-static void usbpd_request_vdm_cmd(struct battery_chg_dev *bcdev, enum uvdm_state cmd, unsigned int *data)
+static int usbpd_request_vdm_cmd(struct battery_chg_dev *bcdev, enum uvdm_state cmd, unsigned int *data)
 {
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
 	u32 prop_id, val = 0;
-	int rc;
 
 	pr_err("usbpd_request_vdm_cmd:cmd = %d, data = %d\n", cmd, *data);
 	switch (cmd) {
@@ -4798,18 +5987,17 @@ static void usbpd_request_vdm_cmd(struct battery_chg_dev *bcdev, enum uvdm_state
 		val = *data;
 		break;
 	default:
-		prop_id = XM_PROP_VDM_CMD_CHARGER_VERSION;
 		pr_info("cmd:%d is not support\n", cmd);
-		break;
+		return -EINVAL;
 	}
 
 	if(cmd == USBPD_UVDM_SESSION_SEED || cmd == USBPD_UVDM_AUTHENTICATION
 		|| cmd == USBPD_UVDM_REVERSE_AUTHEN) {
-		rc = write_ss_auth_prop_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
+		return write_ss_auth_prop_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 				prop_id, data);
 	}
-	else
-		rc = write_property_id(bcdev, pst, prop_id, val);
+
+	return write_property_id(bcdev, pst, prop_id, val);
 }
 
 static ssize_t request_vdm_cmd_store(struct class *c,
@@ -4817,7 +6005,7 @@ static ssize_t request_vdm_cmd_store(struct class *c,
 {
 	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
 						battery_class);
-	int cmd;
+	int cmd, rc;
 	char buffer[65] = {0};
 	u32 data[8] = {0};
 	unsigned int ccount;
@@ -4826,7 +6014,9 @@ static ssize_t request_vdm_cmd_store(struct class *c,
 		return -EINVAL;
 
 	StringToHex(buffer, (u8 *)data, &ccount);
-	usbpd_request_vdm_cmd(bcdev, cmd, data);
+	rc = usbpd_request_vdm_cmd(bcdev, cmd, data);
+	if (rc < 0)
+		return rc;
 	return count;
 }
 
@@ -4853,26 +6043,28 @@ static ssize_t request_vdm_cmd_show(struct class *c,
 	  case USBPD_UVDM_CHARGER_VERSION:
 	  	prop_id = XM_PROP_VDM_CMD_CHARGER_VERSION;
 		rc = read_property_id(bcdev, pst, prop_id);
-		return snprintf(buf, PAGE_SIZE, "%d,%d", cmd, pst->prop[prop_id]);
-	  	break;
+		if (rc < 0)
+			return rc;
+		return scnprintf(buf, PAGE_SIZE, "%d,%d", cmd, pst->prop[prop_id]);
 	  case USBPD_UVDM_CHARGER_TEMP:
 	  	prop_id = XM_PROP_VDM_CMD_CHARGER_TEMP;
 		rc = read_property_id(bcdev, pst, prop_id);
-		return snprintf(buf, PAGE_SIZE, "%d,%d", cmd, pst->prop[prop_id]);
-	  	break;
+		if (rc < 0)
+			return rc;
+		return scnprintf(buf, PAGE_SIZE, "%d,%d", cmd, pst->prop[prop_id]);
 	  case USBPD_UVDM_CHARGER_VOLTAGE:
 	  	prop_id = XM_PROP_VDM_CMD_CHARGER_VOLTAGE;
 		rc = read_property_id(bcdev, pst, prop_id);
-		return snprintf(buf, PAGE_SIZE, "%d,%d", cmd, pst->prop[prop_id]);
-	  	break;
+		if (rc < 0)
+			return rc;
+		return scnprintf(buf, PAGE_SIZE, "%d,%d", cmd, pst->prop[prop_id]);
 	  case USBPD_UVDM_CONNECT:
 	  case USBPD_UVDM_DISCONNECT:
 	  case USBPD_UVDM_SESSION_SEED:
 	  case USBPD_UVDM_VERIFIED:
 	  case USBPD_UVDM_REMOVE_COMPENSATION:
 	  case USBPD_UVDM_REVERSE_AUTHEN:
-	  	return snprintf(buf, PAGE_SIZE, "%d,Null", cmd);
-	  	break;
+	  	return scnprintf(buf, PAGE_SIZE, "%d,Null", cmd);
 	  case USBPD_UVDM_AUTHENTICATION:
 	  	prop_id = XM_PROP_VDM_CMD_AUTHENTICATION;
 		rc = read_ss_auth_property_id(bcdev, pst, prop_id);
@@ -4882,11 +6074,10 @@ static ssize_t request_vdm_cmd_show(struct class *c,
 			bcdev->ss_auth_data[0],bcdev->ss_auth_data[1],bcdev->ss_auth_data[2],bcdev->ss_auth_data[3]);
 		for (i = 0; i < USBPD_UVDM_SS_LEN; i++) {
 			memset(data, 0, sizeof(data));
-			snprintf(data, sizeof(data), "%08lx", bcdev->ss_auth_data[i]);
+			snprintf(data, sizeof(data), "%08x", bcdev->ss_auth_data[i]);
 			strlcat(str_buf, data, sizeof(str_buf));
 		}
-		return snprintf(buf, PAGE_SIZE, "%d,%s", cmd, str_buf);
-	  	break;
+		return scnprintf(buf, PAGE_SIZE, "%d,%s", cmd, str_buf);
 	  default:
 		pr_info("feedbak cmd:%d is not support\n", cmd);
 		break;
@@ -5164,7 +6355,7 @@ static ssize_t fake_temp_show(struct class *c,
 	if (rc < 0)
 		return rc;
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", pst->prop[XM_PROP_FAKE_TEMP]);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", (s32)pst->prop[XM_PROP_FAKE_TEMP]);
 }
 static CLASS_ATTR_RW(fake_temp);
 
@@ -5736,6 +6927,22 @@ static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev) { }
 #endif
 
 #define MAX_UEVENT_LENGTH 50
+static void xm_uevent_fill(struct battery_chg_dev *bcdev,
+			   ssize_t (*show)(struct class *,
+					   struct class_attribute *, char *),
+			   char *prop_buf, char *dst, size_t prefix_len)
+{
+	ssize_t rc;
+
+	prop_buf[0] = '\0';
+	rc = show(&bcdev->battery_class, NULL, prop_buf);
+	if (rc < 0)
+		dst[prefix_len] = '\0';
+	else
+		strscpy(dst + prefix_len, prop_buf,
+			(MAX_UEVENT_LENGTH + 1) - prefix_len);
+}
+
 static void generate_xm_charge_uvent(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, xm_prop_change_work.work);
@@ -5753,11 +6960,17 @@ static void generate_xm_charge_uvent(struct work_struct *work)
 		"POWER_SUPPLY_SOC_DECIMAL=\n",	//length=31+8
 		"POWER_SUPPLY_SOC_DECIMAL_RATE=\n",	//length=31+8
 		"POWER_SUPPLY_SHUTDOWN_DELAY=\n",//28+8
+#if defined(CONFIG_MI_WIRELESS) || !defined(CONFIG_QTI_BATTERY_TAOYAO_STOCK)
+		"POWER_SUPPLY_VBUS_DISABLE=\n",//length=26+1
+#endif
 	};
 	static char *envp[] = {
 		uevent_string[0],
 		uevent_string[1],
 		uevent_string[2],
+#if defined(CONFIG_MI_WIRELESS) || !defined(CONFIG_QTI_BATTERY_TAOYAO_STOCK)
+		uevent_string[3],
+#endif
 #if defined(CONFIG_MI_WIRELESS)
 		uevent_string[3],
 		uevent_string[4],
@@ -5777,47 +6990,32 @@ static void generate_xm_charge_uvent(struct work_struct *work)
 
 #if defined(CONFIG_MI_WIRELESS)
 	/*add our prop start*/
-	reverse_chg_state_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[0]+31, prop_buf,MAX_UEVENT_LENGTH-31);
+	xm_uevent_fill(bcdev, reverse_chg_state_show, prop_buf, uevent_string[0], 31);
+	xm_uevent_fill(bcdev, reverse_chg_mode_show, prop_buf, uevent_string[1], 30);
+	xm_uevent_fill(bcdev, tx_mac_show, prop_buf, uevent_string[2], 20);
+	xm_uevent_fill(bcdev, rx_cep_show, prop_buf, uevent_string[3], 20);
+	xm_uevent_fill(bcdev, rx_cr_show, prop_buf, uevent_string[4], 19);
+	xm_uevent_fill(bcdev, wls_car_adapter_show, prop_buf, uevent_string[5], 29);
+	xm_uevent_fill(bcdev, soc_decimal_show, prop_buf, uevent_string[6], 25);
+	xm_uevent_fill(bcdev, soc_decimal_rate_show, prop_buf, uevent_string[7], 30);
+	xm_uevent_fill(bcdev, shutdown_delay_show, prop_buf, uevent_string[8], 28);
+	xm_uevent_fill(bcdev, vbus_disable_show, prop_buf, uevent_string[9], 26);
 
-	reverse_chg_mode_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[1]+30, prop_buf,MAX_UEVENT_LENGTH-30);
-
-	tx_mac_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[2]+20, prop_buf,MAX_UEVENT_LENGTH-20);
-
-	rx_cep_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[3]+20, prop_buf,MAX_UEVENT_LENGTH-20);
-
-	rx_cr_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[4]+19, prop_buf,MAX_UEVENT_LENGTH-19);
-
-	wls_car_adapter_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[5]+29, prop_buf,MAX_UEVENT_LENGTH-29);
-
-	soc_decimal_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[6]+25, prop_buf,MAX_UEVENT_LENGTH-25);
-
-	soc_decimal_rate_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[7]+30, prop_buf,MAX_UEVENT_LENGTH-30);
-
-	shutdown_delay_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[8]+28, prop_buf,MAX_UEVENT_LENGTH-28);
-
-	dev_err(bcdev->dev,"uevent test : %s\n %s\n %s\n %s\n %s\n %s\n %s\n %s\n %s\n",
-			envp[0], envp[1], envp[2], envp[3], envp[4],envp[5], envp[6],envp[7],envp[8]);
+	dev_dbg(bcdev->dev, "uevent : %s %s %s %s %s %s %s %s %s %s\n",
+		envp[0], envp[1], envp[2], envp[3], envp[4], envp[5], envp[6], envp[7], envp[8], envp[9]);
 #else
-	soc_decimal_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[0]+25, prop_buf,MAX_UEVENT_LENGTH-25);
+	xm_uevent_fill(bcdev, soc_decimal_show, prop_buf, uevent_string[0], 25);
+	xm_uevent_fill(bcdev, soc_decimal_rate_show, prop_buf, uevent_string[1], 30);
+	xm_uevent_fill(bcdev, shutdown_delay_show, prop_buf, uevent_string[2], 28);
 
-	soc_decimal_rate_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[1]+30, prop_buf,MAX_UEVENT_LENGTH-30);
-
-	shutdown_delay_show( &(bcdev->battery_class), NULL, prop_buf);
-	strncpy( uevent_string[2]+28, prop_buf,MAX_UEVENT_LENGTH-28);
-
-	dev_err(bcdev->dev,"uevent test : %s\n %s\n %s\n",
-			envp[0], envp[1], envp[2]);
+#ifndef CONFIG_QTI_BATTERY_TAOYAO_STOCK
+	xm_uevent_fill(bcdev, vbus_disable_show, prop_buf, uevent_string[3], 26);
+	dev_dbg(bcdev->dev, "uevent : %s %s %s %s\n",
+		envp[0], envp[1], envp[2], envp[3]);
+#else
+	dev_dbg(bcdev->dev, "uevent : %s %s %s\n",
+		envp[0], envp[1], envp[2]);
+#endif
 #endif
 
 	/*add our prop end*/
@@ -5879,10 +7077,25 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 	struct device_node *node = bcdev->dev->of_node;
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 	int rc, len;
-	//u32 prev, i, val;
+	u32 fallback_fcc = DEFAULT_RESTRICT_FCC_UA;
 
 	of_property_read_string(node, "qcom,wireless-fw-name",
 				&bcdev->wls_fw_name);
+
+	bcdev->support_wireless_charge = of_property_read_bool(node, "mi,support-wireless");
+	bcdev->support_2s_charging = of_property_read_bool(node, "mi,support-2s-charging");
+	/*
+	 * The taoyao overlay DTS sets mi,use-charge-counter-soc-calibration and
+	 * that overlay is packaged as dtbo.img, but the DT the kernel finally sees
+	 * is assembled by the bootloader from the base DT plus that overlay. Do not
+	 * depend on a single property surviving that merge: enable the sanitised
+	 * SOC path by default and keep mi,disable-charge-counter-soc-calibration as
+	 * the opt-out for boards that want the raw ADSP capacity.
+	 */
+	bcdev->use_charge_counter_soc_calib =
+		!of_property_read_bool(node, "mi,disable-charge-counter-soc-calibration");
+
+	bcdev->thermal_fcc_ua = fallback_fcc;
 
 	rc = of_property_count_elems_of_size(node, "qcom,thermal-mitigation",
 						sizeof(u32));
@@ -5890,44 +7103,12 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 		return 0;
 
 	len = rc;
-#if 0
-	rc = read_property_id(bcdev, pst, BATT_CHG_CTRL_LIM_MAX);
-	if (rc < 0) {
-		pr_err("Failed to read prop BATT_CHG_CTRL_LIM_MAX, rc=%d\n",
-			rc);
-		return rc;
-	}
-
-	prev = pst->prop[BATT_CHG_CTRL_LIM_MAX];
-
-	for (i = 0; i < len; i++) {
-		rc = of_property_read_u32_index(node, "qcom,thermal-mitigation",
-						i, &val);
-		if (rc < 0)
-			return rc;
-
-		if (val > prev) {
-			pr_err("Thermal levels should be in descending order\n");
-			bcdev->num_thermal_levels = -EINVAL;
-			return 0;
-		}
-
-		prev = val;
-	}
-#endif
 
 	bcdev->thermal_levels = devm_kcalloc(bcdev->dev, len + 1,
 					sizeof(*bcdev->thermal_levels),
 					GFP_KERNEL);
 	if (!bcdev->thermal_levels)
 		return -ENOMEM;
-
-	/*
-	 * Element 0 is for normal charging current. Elements from index 1
-	 * onwards is for thermal mitigation charging currents.
-	 */
-
-	bcdev->thermal_levels[0] = pst->prop[BATT_CHG_CTRL_LIM_MAX];
 
 	rc = of_property_read_u32_array(node, "qcom,thermal-mitigation",
 					&bcdev->thermal_levels[1], len);
@@ -5936,11 +7117,21 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 		return rc;
 	}
 
-	bcdev->num_thermal_levels = MAX_THERMAL_LEVEL;
-	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
+	if (bcdev->thermal_levels[1] > fallback_fcc)
+		fallback_fcc = bcdev->thermal_levels[1];
 
-	bcdev->support_wireless_charge = of_property_read_bool(node, "mi,support-wireless");
-	bcdev->support_2s_charging  = of_property_read_bool(node, "mi,support-2s-charging");
+	/*
+	 * Element 0 is for normal charging current. BATT_CHG_CTRL_LIM_MAX is
+	 * either unavailable prior to GLINK link-up or returns thermal level count
+	 * on Xiaomi ADSP; seed with the highest DT level and refresh on link-up.
+	 */
+	if (pst->prop[BATT_CHG_CTRL_LIM_MAX] >= 100000)
+		fallback_fcc = pst->prop[BATT_CHG_CTRL_LIM_MAX];
+
+	bcdev->thermal_levels[0] = fallback_fcc;
+	bcdev->num_dt_thermal_levels = len + 1;
+	bcdev->num_thermal_levels = MAX_THERMAL_LEVEL;
+	bcdev->thermal_fcc_ua = fallback_fcc;
 
 	return 0;
 }
@@ -5964,10 +7155,10 @@ static int fb_notifier_callback(struct notifier_block *nb,
 
 		if ((blank == MI_DISP_DPMS_POWERDOWN ||
 			blank == MI_DISP_DPMS_LP1 || blank == MI_DISP_DPMS_LP2)) {
-			bcdev->blank_state = FB_BLANK;
+			WRITE_ONCE(bcdev->blank_state, FB_BLANK);
 			battery_chg_notify_disable(bcdev);
 		} else if (blank == MI_DISP_DPMS_ON) {
-			bcdev->blank_state = FB_UNBLANK;
+			WRITE_ONCE(bcdev->blank_state, FB_UNBLANK);
 			battery_chg_notify_enable(bcdev);
 		}
 
@@ -6074,6 +7265,12 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	mutex_init(&bcdev->rw_lock);
 	spin_lock_init(&bcdev->ack_lock);
+	spin_lock_init(&bcdev->soc_lock);
+	INIT_DELAYED_WORK(&bcdev->boot_soc_work, battery_soc_boot_work);
+	bcdev->last_soc = -1;
+	bcdev->boot_highest_soc = -1;
+	bcdev->boot_counter_soc = -1;
+	bcdev->applied_thermal_level = -EINVAL;
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
 	init_completion(&bcdev->fw_update_ack);
@@ -6157,9 +7354,11 @@ static int battery_chg_probe(struct platform_device *pdev)
 	if (bcdev->connector_type == USB_CONNECTOR_TYPE_MICRO_USB) {
 		bcdev->typec_class = qti_typec_class_init(bcdev->dev);
 		if (IS_ERR_OR_NULL(bcdev->typec_class)) {
-			dev_err(dev, "Failed to init typec class err=%d\n",
-				PTR_ERR(bcdev->typec_class));
-			return PTR_ERR(bcdev->typec_class);
+			rc = bcdev->typec_class ?
+			     PTR_ERR(bcdev->typec_class) : -ENODEV;
+			dev_err(dev, "Failed to init typec class err=%d\n", rc);
+			bcdev->typec_class = NULL;
+			goto error_class;
 		}
 	}
 
@@ -6176,17 +7375,38 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->hw_version_build = get_hw_id_value();
 #endif
 
+	if (bcdev->use_charge_counter_soc_calib &&
+	    !bcdev->boot_stabilized && !delayed_work_pending(&bcdev->boot_soc_work))
+		schedule_delayed_work(&bcdev->boot_soc_work, msecs_to_jiffies(1000));
+
+#if !defined(CONFIG_MI_WIRELESS) && !defined(CONFIG_DUAL_FUEL_GAUGE) && defined(CONFIG_BQ2597X)
+	BUILD_BUG_ON(XM_PROP_FASTCHGMODE != 62);
+	BUILD_BUG_ON(XM_PROP_FB_BLANK_STATE != 73);
+	BUILD_BUG_ON(XM_PROP_THERMAL_TEMP != 74);
+	BUILD_BUG_ON(XM_PROP_FG1_RM != 79);
+#endif
+
 	dev_err(dev, "battery_chg_probe done\n");
 	return 0;
+error_class:
+	device_init_wakeup(bcdev->dev, false);
+	debugfs_remove_recursive(bcdev->debugfs_dir);
+	class_unregister(&bcdev->battery_class);
 error:
-	bcdev->initialized = false;
-	complete(&bcdev->ack);
+	WRITE_ONCE(bcdev->removing, true);
+	WRITE_ONCE(bcdev->initialized, false);
+	complete_all(&bcdev->ack);
 	mi_disp_unregister_client(&bcdev->fb_notifier);
+	unregister_reboot_notifier(&bcdev->shutdown_notifier);
 #ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
 	cancel_work_sync(&bcdev->fb_notifier_work);
 #endif
 	pmic_glink_unregister_client(bcdev->client);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
+	battery_chg_cancel_all_works(bcdev);
+	pmic_glink_unregister_client(bcdev->client);
+	battery_chg_cancel_all_works(bcdev);
+	sbcdev = NULL;
 	return rc;
 }
 
@@ -6195,16 +7415,23 @@ static int battery_chg_remove(struct platform_device *pdev)
 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
 	int rc;
 
+	WRITE_ONCE(bcdev->removing, true);
+	WRITE_ONCE(bcdev->initialized, false);
+	complete_all(&bcdev->ack);
 	device_init_wakeup(bcdev->dev, false);
 	debugfs_remove_recursive(bcdev->debugfs_dir);
 	class_unregister(&bcdev->battery_class);
 	mi_disp_unregister_client(&bcdev->fb_notifier);
+	unregister_reboot_notifier(&bcdev->shutdown_notifier);
 #ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
 	cancel_work_sync(&bcdev->fb_notifier_work);
 #endif
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	qti_typec_class_deinit(bcdev->typec_class);
+	battery_chg_cancel_all_works(bcdev);
 	rc = pmic_glink_unregister_client(bcdev->client);
+	battery_chg_cancel_all_works(bcdev);
+	sbcdev = NULL;
 	if (rc < 0) {
 		pr_err("Error unregistering from pmic_glink, rc=%d\n", rc);
 		return rc;
@@ -6214,17 +7441,13 @@ static int battery_chg_remove(struct platform_device *pdev)
 }
 static int chg_suspend(struct device *dev)
 {
-	//struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
-
-	pr_err("chg suspend\n");
+	pr_debug("chg suspend\n");
 	return 0;
 }
 
 static int chg_resume(struct device *dev)
 {
-	//struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
-
-	pr_err("chg resume\n");
+	pr_debug("chg resume\n");
 	return 0;
 }
 static const struct of_device_id battery_chg_match_table[] = {
