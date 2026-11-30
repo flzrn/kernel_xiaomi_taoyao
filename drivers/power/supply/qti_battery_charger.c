@@ -271,8 +271,10 @@ enum xm_property_id {
 	XM_PROP_PD_VERIFED,
 	XM_PROP_PDO2,
 	XM_PROP_UVDM_STATE,
+	/* use for MI SMART INTERCHG */
+	XM_PROP_VDM_CMD_SINK_SOC,
 	/*****************/
-#if defined(CONFIG_MI_WIRELESS) || !defined(CONFIG_QTI_BATTERY_TAOYAO_STOCK)
+#if defined(CONFIG_MI_WIRELESS)
 	XM_PROP_WLS_BIN,
 #endif
 	XM_PROP_FASTCHGMODE,
@@ -304,11 +306,20 @@ enum xm_property_id {
 	XM_PROP_FG1_TAMBIENT,
 	XM_PROP_FG1_TREMQ,
 	XM_PROP_FG1_TFULLQ,
+#ifndef CONFIG_QTI_BATTERY_TAOYAO_STOCK
+	XM_PROP_FG_UPDATE_TIME,
+#endif
 	XM_PROP_SHIPMODE_COUNT_RESET,
 	XM_PROP_SPORT_MODE,
+#ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
+	XM_PROP_FG1_RSOC,
+	XM_PROP_FG1_AI,
+	XM_PROP_LAST_NODE,
+#else
 	XM_PROP_CELL1_VOLT,
 	XM_PROP_CELL2_VOLT,
 	XM_PROP_FG_VENDOR_ID,
+#endif
 	XM_PROP_MAX,
 };
 
@@ -6704,6 +6715,30 @@ static ssize_t sport_mode_show(struct class *c,
 }
 static CLASS_ATTR_RW(sport_mode);
 
+#ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
+/* These attributes use the property IDs from the stock taoyao module. */
+#define XM_STOCK_ATTR_RO(_name, _prop, _format)				       \
+static ssize_t _name##_show(struct class *c,				       \
+			    struct class_attribute *attr, char *buf)	       \
+{									       \
+	struct battery_chg_dev *bcdev =					       \
+		container_of(c, struct battery_chg_dev, battery_class);	       \
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];		       \
+	int rc;								       \
+									       \
+	rc = read_property_id(bcdev, pst, _prop);			       \
+	if (rc < 0)							       \
+		return rc;						       \
+									       \
+	return scnprintf(buf, PAGE_SIZE, _format "\n", pst->prop[_prop]);      \
+}									       \
+static CLASS_ATTR_RO(_name)
+
+XM_STOCK_ATTR_RO(fg1_rsoc, XM_PROP_FG1_RSOC, "%d");
+XM_STOCK_ATTR_RO(fg1_ai, XM_PROP_FG1_AI, "%d");
+XM_STOCK_ATTR_RO(last_node, XM_PROP_LAST_NODE, "%u");
+#undef XM_STOCK_ATTR_RO
+#else
 static ssize_t cell1_volt_show(struct class *c,
 					struct class_attribute *attr, char *buf)
 {
@@ -6751,6 +6786,7 @@ static ssize_t fg_vendor_show(struct class *c,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[XM_PROP_FG_VENDOR_ID]);
 }
 static CLASS_ATTR_RO(fg_vendor);
+#endif
 
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
@@ -6886,9 +6922,15 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_fg1_tfullq.attr,
 	&class_attr_shipmode_count_reset.attr,
 	&class_attr_sport_mode.attr,
+#ifdef CONFIG_QTI_BATTERY_TAOYAO_STOCK
+	&class_attr_fg1_rsoc.attr,
+	&class_attr_fg1_ai.attr,
+	&class_attr_last_node.attr,
+#else
 	&class_attr_cell1_volt.attr,
 	&class_attr_cell2_volt.attr,
 	&class_attr_fg_vendor.attr,
+#endif
 	&class_attr_power_max.attr,
 	NULL,
 };
