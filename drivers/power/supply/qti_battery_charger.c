@@ -7127,15 +7127,16 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
 	bcdev->support_wireless_charge = of_property_read_bool(node, "mi,support-wireless");
 	bcdev->support_2s_charging = of_property_read_bool(node, "mi,support-2s-charging");
 	/*
-	 * The taoyao overlay DTS sets mi,use-charge-counter-soc-calibration and
-	 * that overlay is packaged as dtbo.img, but the DT the kernel finally sees
-	 * is assembled by the bootloader from the base DT plus that overlay. Do not
-	 * depend on a single property surviving that merge: enable the sanitised
-	 * SOC path by default and keep mi,disable-charge-counter-soc-calibration as
-	 * the opt-out for boards that want the raw ADSP capacity.
+	 * The Coulomb counter on this pack is not seeded reliably: it can read
+	 * 15-20 points below the ADSP estimate right after a reboot, and the
+	 * driver used to publish that counter value as the battery percentage
+	 * (98 -> 74 -> 65 jumps). The ADSP capacity is the firmware's own fused
+	 * estimate and is what stock ships; make it the source of truth and keep
+	 * the counter-based path opt-in for boards that are known to have a
+	 * well-seeded gauge.
 	 */
 	bcdev->use_charge_counter_soc_calib =
-		!of_property_read_bool(node, "mi,disable-charge-counter-soc-calibration");
+		of_property_read_bool(node, "mi,use-charge-counter-soc-calibration");
 
 	bcdev->thermal_fcc_ua = fallback_fcc;
 
