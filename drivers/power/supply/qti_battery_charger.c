@@ -31,6 +31,18 @@
 #include "qti_typec_class.h"
 #include "qti_battery_taoyao_miev.h"
 
+/*
+ * Battery authentication handling is a test knob so both behaviours can be
+ * exercised without a rebuild. false (default) keeps this build's behaviour:
+ * userspace authentic=0 writes are forced to 1 and the gauge is authenticated
+ * at GLINK link-up. true forwards userspace values unchanged and skips the
+ * link-up write, i.e. the plain 0211 semantics.
+ */
+static bool forward_authentic;
+module_param(forward_authentic, bool, 0644);
+MODULE_PARM_DESC(forward_authentic,
+		 "Forward authentic writes unchanged (default: force 1)");
+
 #define MSG_OWNER_BC			32778
 #define MSG_TYPE_REQ_RESP		1
 #define MSG_TYPE_NOTIFY			2
@@ -451,6 +463,62 @@ struct psy_state {
 	u32			opcode_set;
 };
 
+/*
+ * Battery resilience layer.
+ *
+ * The ADSP or the pack can publish a placeholder tuple (15 %, 3.700 V, 50.0 C,
+ * Warm) or a stuck Cold tuple (25.0 C, Cold, 0 A) that the AP cannot clear.
+ * This layer only detects such an episode, holds the last measured value for a
+ * short bounded window, re-reads a few times, and counts/logs everything. It
+ * never clamps a value, never raises a limit, never invents a temperature and
+ * never hides Overheat/Hot.
+ */
+#define BATT_RES_CAP_HOLD_NS	(120 * NSEC_PER_SEC)
+#define BATT_RES_TEMP_HOLD_NS	(20 * NSEC_PER_SEC)
+#define BATT_RES_RAW_TTL_NS	(15 * NSEC_PER_SEC)
+#define BATT_RES_PROBE_NS	(60 * NSEC_PER_SEC)
+#define BATT_RES_PROBE_MAX	3
+#define BATT_RES_KICK_NS	(30 * NSEC_PER_SEC)
+
+enum batt_res_kind {
+	BATT_RES_NONE = 0,
+	BATT_RES_PLACEHOLDER,
+	BATT_RES_COLD,
+};
+
+struct batt_res_state {
+	/* Raw snapshot in canonical ADSP units, and when it was taken. */
+	u32	raw_cap;	/* 0.01 %	*/
+	u32	raw_uv;		/* uV		*/
+	u32	raw_full;	/* uAh		*/
+	u32	raw_temp;	/* 0.01 degC	*/
+	u32	raw_health;	/* POWER_SUPPLY_HEALTH_* */
+	int	raw_i;		/* uA		*/
+	u32	raw_cc;		/* uAh		*/
+	s64	cap_ns, uv_ns, full_ns, temp_ns, health_ns, i_ns, cc_ns;
+	/* Last values published while no fault was active. */
+	int	good_cap;
+	int	good_uv;
+	int	good_temp;	/* 0.01 degC */
+	int	good_health;
+	bool	have_cap, have_uv, have_temp, have_health;
+	/* Episode state. */
+	int	kind;
+	int	clean;
+	s64	episode_ns;
+	u64	faults, holds, recoveries, kicks;
+	s64	last_fault_ns;
+	s64	last_err_ns;
+	int	last_err_opcode;
+	int	last_err_prop;
+	int	last_err_rc;
+	/* Bounded re-read probe. */
+	s64	last_probe_ns;
+	int	probes;
+	/* Kick rate limit. */
+	s64	last_kick_ns;
+};
+
 struct battery_chg_dev {
 	struct device			*dev;
 	struct class			battery_class;
@@ -534,7 +602,28 @@ struct battery_chg_dev {
 	bool				initialized;
 	bool				notify_en;
 	bool				removing;
+	struct batt_res_state		res;
 };
+
+/*
+ * Remember the last GLINK error and print it once with the raw tuple that was
+ * current at the time. This never changes any state and never takes rw_lock;
+ * it runs from the response path and from the write timeout.
+ */
+static void batt_res_note_err(struct battery_chg_dev *bcdev, int opcode,
+			      int prop_id, int rc)
+{
+	struct batt_res_state *r = &bcdev->res;
+
+	r->last_err_ns = ktime_get_boottime_ns();
+	r->last_err_opcode = opcode;
+	r->last_err_prop = prop_id;
+	r->last_err_rc = rc;
+
+	pr_info_ratelimited("qti_battery_charger: glink error opcode=%#x prop=%d rc=%d (cap=%u uv=%u temp=%u health=%u i=%d cc=%u)\n",
+			    opcode, prop_id, rc, r->raw_cap, r->raw_uv,
+			    r->raw_temp, r->raw_health, r->raw_i, r->raw_cc);
+}
 
 static const int battery_prop_map[BATT_PROP_MAX] = {
 	[BATT_STATUS]		= POWER_SUPPLY_PROP_STATUS,
@@ -763,6 +852,9 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 					msecs_to_jiffies(BC_WAIT_TIME_MS));
 		if (!rc) {
 			pr_err("Error, timed out sending message\n");
+			batt_res_note_err(bcdev, hdr->opcode,
+					  has_property ? property : -1,
+					  -ETIMEDOUT);
 			rc = -ETIMEDOUT;
 		} else {
 			spin_lock_irqsave(&bcdev->ack_lock, flags);
@@ -1109,6 +1201,9 @@ static void battery_chg_ack_resp_error(struct battery_chg_dev *bcdev,
 		bcdev->resp_ret = (int)resp_msg->ret_code < 0 ?
 				  (int)resp_msg->ret_code : -EINVAL;
 		*ack_set = true;
+		batt_res_note_err(bcdev, resp_msg->hdr.opcode,
+				  resp_msg->property_id,
+				  (int)resp_msg->ret_code);
 	}
 }
 
@@ -3044,6 +3139,385 @@ static int taoyao_power_save_soc(int soc)
 }
 #endif
 
+/* ---------------------------------------------------------------- */
+/* Battery resilience layer: detect, hold briefly, re-read, report.  */
+/* ---------------------------------------------------------------- */
+
+static bool batt_res_fresh(s64 ts, s64 now)
+{
+	return ts && now - ts <= BATT_RES_RAW_TTL_NS;
+}
+
+static const char *batt_res_kind_name(int kind)
+{
+	switch (kind) {
+	case BATT_RES_PLACEHOLDER:
+		return "placeholder";
+	case BATT_RES_COLD:
+		return "cold";
+	default:
+		return "none";
+	}
+}
+
+/* Refresh the raw snapshot with the property the getter just read. */
+static void batt_res_snapshot(struct battery_chg_dev *bcdev,
+			      struct psy_state *pst,
+			      enum power_supply_property prop, s64 now)
+{
+	struct batt_res_state *r = &bcdev->res;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CAPACITY:
+		r->raw_cap = bcdev->last_capacity_query_ns ?
+			     bcdev->cached_capacity : pst->prop[BATT_CAPACITY];
+		r->cap_ns = now;
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		r->raw_temp = pst->prop[BATT_TEMP];
+		r->temp_ns = now;
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		r->raw_health = pst->prop[BATT_HEALTH];
+		r->health_ns = now;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		r->raw_uv = pst->prop[BATT_VOLT_NOW];
+		r->uv_ns = now;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		r->raw_i = pst->prop[BATT_CURR_NOW];
+		r->i_ns = now;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		r->raw_cc = pst->prop[BATT_CHG_COUNTER];
+		r->cc_ns = now;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		r->raw_full = pst->prop[BATT_CHG_FULL];
+		r->full_ns = now;
+		break;
+	default:
+		break;
+	}
+}
+
+/*
+ * Classify from freshly read raw values only. Both tuples are exact, so a real
+ * 15 % pack (real charge_full, drifting temperature) cannot match, and a real
+ * COLD needs live voltage and counter so a dead gauge is not held.
+ */
+static int batt_res_classify(struct battery_chg_dev *bcdev)
+{
+	struct batt_res_state *r = &bcdev->res;
+	s64 now = ktime_get_boottime_ns();
+
+	if (!batt_res_fresh(r->cap_ns, now) ||
+	    !batt_res_fresh(r->uv_ns, now) ||
+	    !batt_res_fresh(r->temp_ns, now) ||
+	    !batt_res_fresh(r->full_ns, now))
+		return BATT_RES_NONE;
+
+	if (r->raw_cap == 1500 && r->raw_uv == SOC_PLACEHOLDER_UV &&
+	    r->raw_temp == 5000 &&
+	    (r->raw_full == SOC_PLACEHOLDER_FULL ||
+	     r->raw_full == SOC_PLACEHOLDER_COUNTER))
+		return BATT_RES_PLACEHOLDER;
+
+	if (!batt_res_fresh(r->health_ns, now) ||
+	    !batt_res_fresh(r->i_ns, now) ||
+	    !batt_res_fresh(r->cc_ns, now))
+		return BATT_RES_NONE;
+
+	if (r->raw_health == POWER_SUPPLY_HEALTH_COLD &&
+	    r->raw_temp == 2500 && r->raw_i == 0 &&
+	    r->raw_uv > 3600000 && r->raw_uv != SOC_PLACEHOLDER_UV &&
+	    r->raw_cc > 100000)
+		return BATT_RES_COLD;
+
+	return BATT_RES_NONE;
+}
+
+/* Replace a faulted value with the last good one for a bounded window. */
+static void batt_res_hold(struct battery_chg_dev *bcdev,
+			  enum power_supply_property prop, int *val)
+{
+	struct batt_res_state *r = &bcdev->res;
+	s64 elapsed = ktime_get_boottime_ns() - r->episode_ns;
+
+	if (r->kind == BATT_RES_NONE)
+		return;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CAPACITY:
+		/* Capacity stays live during a Cold episode; only the fixed
+		 * placeholder percentage is worth holding. */
+		if (r->kind != BATT_RES_PLACEHOLDER && r->raw_cap != 1500)
+			break;
+		if (!r->have_cap || elapsed > BATT_RES_CAP_HOLD_NS)
+			break;
+		*val = r->good_cap;
+		r->holds++;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		if (r->raw_uv != SOC_PLACEHOLDER_UV)
+			break;
+		if (!r->have_uv || elapsed > BATT_RES_CAP_HOLD_NS)
+			break;
+		*val = r->good_uv;
+		r->holds++;
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		/*
+		 * Hold only a reading that is lower than the last good one.
+		 * The placeholder 50.0 degC is above a real pack temperature,
+		 * so it is published unchanged. This can report a higher value
+		 * than the ADSP currently gives, but never a lower one, and it
+		 * never invents a temperature.
+		 */
+		if (!r->have_temp || elapsed > BATT_RES_TEMP_HOLD_NS)
+			break;
+		if (r->raw_temp >= r->good_temp)
+			break;
+		*val = DIV_ROUND_CLOSEST(r->good_temp, 10);
+		r->holds++;
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		/* Never mask a real over-temperature report. */
+		if (!r->have_health || elapsed > BATT_RES_TEMP_HOLD_NS)
+			break;
+		if (r->raw_health != POWER_SUPPLY_HEALTH_COLD &&
+		    r->raw_health != POWER_SUPPLY_HEALTH_WARM)
+			break;
+		if (r->raw_health == r->good_health)
+			break;
+		*val = r->good_health;
+		r->holds++;
+		break;
+	default:
+		break;
+	}
+}
+
+/* Remember a clean value as the next hold candidate. */
+static void batt_res_store_good(struct battery_chg_dev *bcdev,
+				enum power_supply_property prop, int val)
+{
+	struct batt_res_state *r = &bcdev->res;
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CAPACITY:
+		if (val < 0 || val > 100)
+			return;
+		r->good_cap = val;
+		r->have_cap = true;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		if (r->raw_uv < 3000000 || r->raw_uv > 4500000)
+			return;
+		r->good_uv = val;
+		r->have_uv = true;
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		/* Never let the placeholder become a hold candidate. */
+		if (r->raw_temp == 5000 || r->raw_temp > 10000)
+			return;
+		r->good_temp = r->raw_temp;
+		r->have_temp = true;
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		if (val == POWER_SUPPLY_HEALTH_OVERHEAT ||
+		    val == POWER_SUPPLY_HEALTH_HOT ||
+		    val == POWER_SUPPLY_HEALTH_UNKNOWN)
+			return;
+		r->good_health = val;
+		r->have_health = true;
+		break;
+	default:
+		break;
+	}
+}
+
+/*
+ * Recovery is read-only. The only writes this driver has are plain
+ * request/response calls with no reset semantics, so re-issuing them cannot be
+ * shown to restart a stuck ADSP state, and re-writing a current limit could
+ * look like overriding a firmware derate. Re-read three properties instead.
+ */
+static void batt_res_probe(struct battery_chg_dev *bcdev,
+			   struct psy_state *pst, s64 now)
+{
+	struct batt_res_state *r = &bcdev->res;
+
+	if (r->probes >= BATT_RES_PROBE_MAX)
+		return;
+	if (r->last_probe_ns && now - r->last_probe_ns < BATT_RES_PROBE_NS)
+		return;
+
+	r->last_probe_ns = now;
+	r->probes++;
+	r->recoveries++;
+
+	if (read_property_id(bcdev, pst, BATT_CAPACITY) >= 0) {
+		r->raw_cap = pst->prop[BATT_CAPACITY];
+		r->cap_ns = ktime_get_boottime_ns();
+	}
+	if (read_property_id(bcdev, pst, BATT_TEMP) >= 0) {
+		r->raw_temp = pst->prop[BATT_TEMP];
+		r->temp_ns = ktime_get_boottime_ns();
+	}
+	if (read_property_id(bcdev, pst, BATT_HEALTH) >= 0) {
+		r->raw_health = pst->prop[BATT_HEALTH];
+		r->health_ns = ktime_get_boottime_ns();
+	}
+
+	pr_info_ratelimited("qti_battery_charger: battery resilience probe %d/%d: cap=%u temp=%u health=%u\n",
+			    r->probes, BATT_RES_PROBE_MAX, r->raw_cap,
+			    r->raw_temp, r->raw_health);
+}
+
+static void batt_res_apply(struct battery_chg_dev *bcdev,
+			   struct psy_state *pst,
+			   enum power_supply_property prop, int *val)
+{
+	struct batt_res_state *r = &bcdev->res;
+	s64 now = ktime_get_boottime_ns();
+	u64 holds = r->holds;
+	int kind;
+
+	batt_res_snapshot(bcdev, pst, prop, now);
+	kind = batt_res_classify(bcdev);
+
+	if (kind != BATT_RES_NONE) {
+		if (r->kind == BATT_RES_NONE) {
+			r->kind = kind;
+			r->clean = 0;
+			r->episode_ns = now;
+			r->last_fault_ns = now;
+			r->probes = 0;
+			r->last_probe_ns = 0;
+			r->faults++;
+			pr_info("qti_battery_charger: battery resilience: %s episode (cap=%u uv=%u full=%u temp=%u health=%u i=%d cc=%u)\n",
+				batt_res_kind_name(kind), r->raw_cap, r->raw_uv,
+				r->raw_full, r->raw_temp, r->raw_health,
+				r->raw_i, r->raw_cc);
+		}
+		r->clean = 0;
+	} else if (r->kind != BATT_RES_NONE) {
+		/* Require two clean evaluations so one stale property cannot
+		 * end an episode early. */
+		if (++r->clean >= 2) {
+			pr_info("qti_battery_charger: battery resilience: %s episode cleared after %lld ms (probes=%d)\n",
+				batt_res_kind_name(r->kind),
+				ktime_to_ms(now - r->episode_ns), r->probes);
+			r->kind = BATT_RES_NONE;
+			r->clean = 0;
+		}
+	}
+
+	batt_res_hold(bcdev, prop, val);
+
+	if (r->holds == holds && r->kind == BATT_RES_NONE)
+		batt_res_store_good(bcdev, prop, *val);
+
+	if (r->kind != BATT_RES_NONE)
+		batt_res_probe(bcdev, pst, now);
+}
+
+static ssize_t batt_resilience_show(struct class *c,
+				    struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	struct batt_res_state *r = &bcdev->res;
+	s64 now = ktime_get_boottime_ns();
+	s64 elapsed_ms = r->kind != BATT_RES_NONE ?
+			 ktime_to_ms(now - r->episode_ns) : 0;
+	s64 cap_left = r->kind != BATT_RES_NONE ?
+		       max_t(s64, ktime_to_ms(BATT_RES_CAP_HOLD_NS) -
+			     elapsed_ms, 0) : 0;
+	s64 temp_left = r->kind != BATT_RES_NONE ?
+			max_t(s64, ktime_to_ms(BATT_RES_TEMP_HOLD_NS) -
+			      elapsed_ms, 0) : 0;
+
+	return scnprintf(buf, PAGE_SIZE,
+		"kind=%s faults=%llu holds=%llu recoveries=%llu kicks=%llu\n"
+		"last_fault_ms=%lld last_err_ms=%lld last_err_opcode=%d last_err_prop=%d last_err_rc=%d\n"
+		"raw cap=%u uv=%u full=%u temp=%u health=%u i=%d cc=%u\n"
+		"held cap=%d uv=%d temp=%d health=%d\n"
+		"cap_hold_ms=%lld temp_hold_ms=%lld auth_forward=%d\n",
+		batt_res_kind_name(r->kind), r->faults, r->holds,
+		r->recoveries, r->kicks,
+		r->last_fault_ns ? ktime_to_ms(r->last_fault_ns) : 0,
+		r->last_err_ns ? ktime_to_ms(r->last_err_ns) : 0,
+		r->last_err_opcode, r->last_err_prop, r->last_err_rc,
+		r->raw_cap, r->raw_uv, r->raw_full, r->raw_temp,
+		r->raw_health, r->raw_i, r->raw_cc,
+		r->have_cap ? r->good_cap : -1,
+		r->have_uv ? r->good_uv : -1,
+		r->have_temp ? r->good_temp : -1,
+		r->have_health ? r->good_health : -1,
+		cap_left, temp_left, forward_authentic ? 1 : 0);
+}
+static CLASS_ATTR_RO(batt_resilience);
+
+/*
+ * kick: write 1 to re-apply, once, the two limits this driver already owns,
+ * with the exact values it last wrote. It never writes authentic, never
+ * changes the thermal level and never writes a value above the current one.
+ *   - FCC: __battery_psy_set_charge_current(last_fcc_ua), which re-pushes the
+ *     current thermal-level index. Skipped (no write) when no FCC was ever
+ *     configured, and skipped while the ADSP reports a non-normal health so a
+ *     firmware derate is not overridden.
+ *   - USB ICL: usb_psy_set_icl(usb_icl_ua), byte-identical to the last value.
+ *     The helper itself refuses (no write, -EINVAL) unless the adapter is SDP
+ *     or PD; usb_icl_ua == 0 is skipped as well.
+ */
+static ssize_t kick_store(struct class *c,
+			  struct class_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						     battery_class);
+	struct batt_res_state *r = &bcdev->res;
+	s64 now = ktime_get_boottime_ns();
+	bool val;
+	int rc_fcc, rc_icl;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+	if (!val)
+		return -EINVAL;
+
+	if (r->last_kick_ns && now - r->last_kick_ns < BATT_RES_KICK_NS)
+		return -EAGAIN;
+
+	r->last_kick_ns = now;
+	r->kicks++;
+
+	if (!bcdev->last_fcc_ua)
+		rc_fcc = -EINVAL;
+	else if (!r->health_ns || now - r->health_ns > BATT_RES_RAW_TTL_NS ||
+		 (r->raw_health != POWER_SUPPLY_HEALTH_GOOD &&
+		  r->raw_health != POWER_SUPPLY_HEALTH_UNKNOWN))
+		rc_fcc = -EAGAIN;
+	else
+		rc_fcc = __battery_psy_set_charge_current(bcdev,
+							  bcdev->last_fcc_ua);
+
+	if (!bcdev->usb_icl_ua)
+		rc_icl = -EINVAL;
+	else
+		rc_icl = usb_psy_set_icl(bcdev, USB_INPUT_CURR_LIMIT,
+					 bcdev->usb_icl_ua);
+
+	pr_info("qti_battery_charger: kick: fcc=%u uA rc=%d, icl=%u uA rc=%d\n",
+		bcdev->last_fcc_ua, rc_fcc, bcdev->usb_icl_ua, rc_icl);
+
+	return count;
+}
+static CLASS_ATTR_WO(kick);
+
 static int battery_psy_get_prop(struct power_supply *psy,
 		enum power_supply_property prop,
 		union power_supply_propval *pval)
@@ -3139,6 +3613,10 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->intval = pst->prop[prop_id];
 		break;
 	}
+
+	/* MODEL_NAME carries a string; never touch pval->intval for it. */
+	if (prop != POWER_SUPPLY_PROP_MODEL_NAME)
+		batt_res_apply(bcdev, pst, prop, &pval->intval);
 
 	return rc;
 }
@@ -3329,16 +3807,19 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	 * Initialize battery authentication immediately upon GLINK link establishment.
 	 * Retry briefly if the ADSP fuel gauge service isn't accepting writes yet.
 	 */
-	for (retries = 0; retries < 3; retries++) {
-		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
-				       XM_PROP_AUTHENTIC, 1);
-		if (rc >= 0)
-			break;
-		msleep(200);
+	if (!forward_authentic) {
+		for (retries = 0; retries < 3; retries++) {
+			rc = write_property_id(bcdev,
+					       &bcdev->psy_list[PSY_TYPE_XM],
+					       XM_PROP_AUTHENTIC, 1);
+			if (rc >= 0)
+				break;
+			msleep(200);
+		}
+		if (rc < 0)
+			pr_warn("qti_battery_charger: early authentic=1 write failed, rc=%d\n",
+				rc);
 	}
-	if (rc < 0)
-		pr_warn("qti_battery_charger: early authentic=1 write failed, rc=%d\n",
-			rc);
 
 	/*
 	 * Schedule boot_soc_work proactively at GLINK link-up so the driver
@@ -4401,13 +4882,14 @@ static ssize_t authentic_store(struct class *c,
 	 * fuel gauge into fail-safe (0mAh / 1% SOC). Always ensure the gauge
 	 * remains authentic=1 so that no userspace patch or module is required.
 	 */
-	if (!val)
+	if (!val && !forward_authentic)
 		pr_warn_ratelimited("authentic_store: userspace requested authentic=0, forcing 1 to prevent ADSP fail-safe lock\n");
 	else
 		pr_info("authentic_store: %d\n", val);
 
 	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
-				XM_PROP_AUTHENTIC, 1);
+				XM_PROP_AUTHENTIC,
+				forward_authentic ? val : 1);
 	if (rc < 0)
 		return rc;
 
@@ -6932,6 +7414,8 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_fg_vendor.attr,
 #endif
 	&class_attr_power_max.attr,
+	&class_attr_batt_resilience.attr,
+	&class_attr_kick.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class);
