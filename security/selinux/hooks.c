@@ -7303,7 +7303,11 @@ static __init int selinux_init(void)
 	pr_info("SELinux:  Initializing.\n");
 
 	memset(&selinux_state, 0, sizeof(selinux_state));
+#ifdef CONFIG_COS17_SELINUX_GATE
+	enforcing_set(&selinux_state, false); /* COS17_ENFORCE_GATE */
+#else
 	enforcing_set(&selinux_state, selinux_enforcing_boot);
+#endif
 	selinux_state.checkreqprot = selinux_checkreqprot_boot;
 	selinux_ss_init(&selinux_state.ss);
 	selinux_avc_init(&selinux_state.avc);

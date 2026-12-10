@@ -157,6 +157,12 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	if (sscanf(page, "%d", &new_value) != 1)
 		goto out;
 
+#ifdef CONFIG_COS17_SELINUX_GATE
+	/* COS17_ENFORCE_GATE: keep second_stage init permissive; userspace setenforce 1 enforces */
+	if (new_value && current && !strcmp(current->comm, "init"))
+		new_value = 0;
+#endif
+
 	new_value = !!new_value;
 
 	old_value = enforcing_enabled(state);

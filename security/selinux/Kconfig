@@ -101,3 +101,11 @@ config SECURITY_SELINUX_SIDTAB_HASH_BITS
 	  collisions may be viewed at /sys/fs/selinux/ss/sidtab_hash_stats. If
 	  chain lengths are high (e.g. > 20) then selecting a higher value here
 	  will ensure that lookups times are short and stable.
+
+config COS17_SELINUX_GATE
+	bool "ColorOS 17 SELinux enforcing gate"
+	depends on SECURITY_SELINUX
+	default n
+	help
+	  Start permissive at selinux_init and ignore enforcing flips from
+	  PID 1 init during second_stage so ColorOS 17 ports can boot.
