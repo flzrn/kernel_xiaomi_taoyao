@@ -35,6 +35,10 @@
 #define AVC_DEF_CACHE_THRESHOLD		512
 #define AVC_CACHE_RECLAIM		16
 
+#ifdef CONFIG_KSU
+extern bool ksu_avc_audit_suppressed(u32 ssid, u32 tsid, u16 tclass);
+#endif
+
 #ifdef CONFIG_SECURITY_SELINUX_AVC_STATS
 #define avc_cache_stats_incr(field)	this_cpu_inc(avc_cache_stats.field)
 #else
@@ -785,6 +789,16 @@ noinline int slow_avc_audit(struct selinux_state *state,
 
 	if (WARN_ON(!tclass || tclass >= ARRAY_SIZE(secclass_map)))
 		return -EINVAL;
+
+#ifdef CONFIG_KSU
+	/*
+	 * Never let a denial that names a KernelSU/LSPosed target reach the
+	 * audit log: logd is readable by apps and a rewritten tcontext is
+	 * itself a detection signal.
+	 */
+	if (ksu_avc_audit_suppressed(ssid, tsid, tclass))
+		return 0;
+#endif
 
 	if (!a) {
 		a = &stack_data;
