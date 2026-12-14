@@ -290,6 +290,14 @@ struct nm_payload {
     char buffer[4068];
 } __attribute__((packed));
 
+struct nm_key_payload {
+    u64 user_addr;
+    u32 total_size;
+    u32 flags;
+} __attribute__((packed));
+
+#define NM_MAX_PAYLOAD (1024U * 1024U)
+
 struct nm_rule_hdr {
     u32 flags;
     u32 uid;
@@ -366,6 +374,10 @@ struct nm_del_hdr {
 #ifndef for_each_alias
 #define for_each_alias(dentry, inode) \
     hlist_for_each_entry(dentry, &(inode)->i_dentry, d_u.d_alias)
+#endif
+
+#ifndef __no_sanitize_undefined
+# define __no_sanitize_undefined
 #endif
 
 #ifndef DCACHE_DONTCACHE
