@@ -22,7 +22,7 @@
 #include <linux/fscrypt.h>
 #endif
 
-#define NOMOUNT_BASE_VERSION "23"
+#define NOMOUNT_BASE_VERSION "24"
 #ifdef NOMOUNT_COMMIT_COUNT
     #define NOMOUNT_VERSION ""NOMOUNT_BASE_VERSION" ("NOMOUNT_COMMIT_COUNT")"
 #else
@@ -376,6 +376,11 @@ struct nm_del_hdr {
     hlist_for_each_entry(dentry, &(inode)->i_dentry, d_u.d_alias)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0)
+#define file_write_and_wait_range(file, lstart, lend) \
+	filemap_write_and_wait_range((file)->f_mapping, (lstart), (lend))
+#endif
+
 #ifndef __no_sanitize_undefined
 # define __no_sanitize_undefined
 #endif
@@ -422,7 +427,7 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
 {
     if (fop->iterate_shared)
         return fop->iterate_shared(file, ctx);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+#if defined(NM_HAS_ITERATE)
     else if (fop->iterate)
         return fop->iterate(file, ctx);
 #endif
@@ -448,7 +453,7 @@ static inline struct nm_dir_ops *nm_get_nm_fop(const struct file_operations *fop
     if (unlikely(!fop)) return NULL;
     if (fop->iterate_shared == nm_hijacked_iterate_dir)
         return container_of(fop, struct nm_dir_ops, fake_fop);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+#if defined(NM_HAS_ITERATE)
     if (fop->iterate == nm_hijacked_iterate_dir)
         return container_of(fop, struct nm_dir_ops, fake_fop);
 #endif
