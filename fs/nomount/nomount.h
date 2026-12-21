@@ -44,6 +44,9 @@
 #define NM_NODE_NATIVE_FILE (1 << 0)
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
 #define NM_NODE_HAS_OPAQUE (1 << 2)
+#define NM_NODE_STOCK_EXISTS (1 << 3)
+#define NM_NODE_STOCK_ABSENT (1 << 4)
+#define NM_NODE_STOCK_SAME_TYPE (1 << 5)
 
 /* logs */
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
@@ -137,13 +140,15 @@ struct nm_node {
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
+    unsigned long stock_ino;
     int readdir_count;
     u32 path_hash;
     u16 path_len;
     u16 name_len;
     u16 name_hash;
     u8 flags;
-    u8 needs_proxy_count;
+    u8 stock_dtype;
+    int needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
@@ -399,8 +404,17 @@ struct nm_del_hdr {
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
 {
     loff_t size = i_size_read(r_inode);
-    if (unlikely(i_size_read(v_inode) != size))
+    if (likely(i_size_read(v_inode) == size))
+        return;
+#if BITS_PER_LONG == 32 && defined(CONFIG_SMP)
+    spin_lock(&v_inode->i_lock);
+    size = i_size_read(r_inode);
+#endif
+    if (i_size_read(v_inode) != size)
         i_size_write(v_inode, size);
+#if BITS_PER_LONG == 32 && defined(CONFIG_SMP)
+    spin_unlock(&v_inode->i_lock);
+#endif
 }
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
@@ -529,12 +543,12 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
 #endif
-        || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
+        || m == RAMFS_MAGIC;
 }
 
 static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
 {
-    if (!info->direct_ok || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+    if (!info->direct_ok || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
 
     return true;
@@ -553,6 +567,15 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
     return false;
 }
 
+static inline bool nm_is_immutable_fs(struct super_block *sb)
+{
+    unsigned long m = sb->s_magic;
+    return m == SQUASHFS_MAGIC
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+        || m == EROFS_SUPER_MAGIC_V1
+#endif
+        ;
+}
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
 {
