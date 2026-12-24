@@ -2,6 +2,7 @@
 #include "compat/kernel_compat.h"
 #include <linux/kallsyms.h>
 #include <linux/cred.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -936,7 +937,7 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .cmd = KSU_IOCTL_SET_SEPOLICY,
         .name = "SET_SEPOLICY",
         .handler = do_set_sepolicy,
-        .perm_check = only_root
+        .perm_check = require_load_policy_perm
     },
     {
         .cmd = KSU_IOCTL_CHECK_SAFEMODE,
@@ -1055,6 +1056,12 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .allow_su_session = true
     },
     {
+        .cmd = KSU_IOCTL_LOOKUP_SYMBOLS,
+        .name = "LOOKUP_SYMBOLS",
+        .handler = do_lookup_symbols,
+        .perm_check = only_root
+    },
+    {
         .cmd = KSU_IOCTL_GET_UID_POLICY_SNAPSHOT,
         .name = "GET_UID_POLICY_SNAPSHOT",
         .handler = ksu_uid_policy_get_snapshot,
@@ -1102,7 +1109,7 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void 
 			    !ksu_ioctl_handlers[i].perm_check() &&
 			    !(ksu_ioctl_handlers[i].allow_su_session &&
 			      ksu_is_su_session_fd(filp))) {
-				pr_warn("ksu ioctl: permission denied for cmd=0x%x uid=%d\n",
+				pr_warn_ratelimited("ksu ioctl: permission denied for cmd=0x%x uid=%d\n",
 					cmd, current_uid().val);
 				return -EPERM;
 			}
@@ -1111,7 +1118,7 @@ long ksu_supercall_handle_ioctl(const struct file *filp, unsigned int cmd, void 
 		}
 	}
 
-	pr_warn("ksu ioctl: unsupported command 0x%x\n", cmd);
+	pr_warn_ratelimited("ksu ioctl: unsupported command 0x%x\n", cmd);
 	return -ENOTTY;
 }
 
