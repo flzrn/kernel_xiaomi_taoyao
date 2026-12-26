@@ -113,6 +113,36 @@ jobs:
           z = zipfile.ZipFile('arunika/taoyao-xxksu-0810-fixed-v2.zip')
           for n in z.namelist():
               z.extract(n, '/tmp/ak3')
+          # Stock HyperOS vendor_boot ships first-stage modules built for the
+          # stock 5.4.289-qgki kernel.  Our kernel is 5.4.305-Arunika with those
+          # drivers built-in, so first-stage init's strict module load fails on
+          # vermagic mismatch.  Drop lib/modules from the vendor_boot ramdisk.
+          p = '/tmp/ak3/anykernel.sh'
+          s = open(p).read()
+          old = '''# vendor_boot install
+          split_boot;
+          inject_cmdline
+          flash_boot;'''
+          new = '''# vendor_boot install
+          split_boot;
+          cd $AKHOME;
+          if [ -s "$SPLITIMG/ramdisk.cpio" -o -s "$SPLITIMG/ramdisk.cpio.gz" ]; then
+            unpack_ramdisk;
+            if [ -d "$RAMDISK/lib/modules" ]; then
+              rm -rf "$RAMDISK/lib/modules";
+              repack_ramdisk;
+              ui_print " " "Removed stock vendor_boot kernel modules (drivers are built-in).";
+            fi;
+            cd $AKHOME;
+          fi;
+          # vendor_boot has no kernel; hide Image so flash_boot does not copy it into split_img
+          if [ -f "$AKHOME/Image" ]; then mv "$AKHOME/Image" "$AKHOME/Image.vb"; fi;
+          inject_cmdline
+          flash_boot;
+          if [ -f "$AKHOME/Image.vb" ]; then mv "$AKHOME/Image.vb" "$AKHOME/Image"; fi;'''
+          if old not in s:
+              raise SystemExit('vendor_boot block not found in anykernel.sh')
+          open(p, 'w').write(s.replace(old, new))
           EOF
           # taoyao is virtual A/B: inside a recovery /postinstall/tmp exists, which
           # makes AnyKernel3 flip SLOT to the inactive slot and silently flash
