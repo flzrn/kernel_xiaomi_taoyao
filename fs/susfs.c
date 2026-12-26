@@ -34,7 +34,7 @@ extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
 extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);
 
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
-DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
+DEFINE_STATIC_KEY_FALSE(susfs_is_log_enabled);
 #define SUSFS_LOGI(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
 #define SUSFS_LOGE(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
 #else
@@ -223,6 +223,37 @@ static void susfs_run_sus_path_loop(void) {
 	}
 	srcu_read_unlock(&susfs_srcu_sus_path_loop, srcu_idx);
 	revert_creds(saved);
+}
+
+/*
+ * Keep a kernel-default sus_path entry in the refresh list and flag it now.
+ * The refresh loop re-applies the flag if the path is recreated later.
+ */
+void susfs_add_default_sus_paths(void) {
+	struct st_susfs_sus_path_list *cursor, *new_list;
+	bool found = false;
+
+	mutex_lock(&susfs_mutex_lock_sus_path);
+	list_for_each_entry(cursor, &LH_SUS_PATH_LOOP, list) {
+		if (!strcmp(cursor->target_pathname, "/data/adb")) {
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		new_list = kzalloc(sizeof(*new_list), GFP_KERNEL);
+		if (new_list) {
+			strscpy(new_list->info.target_pathname, "/data/adb", SUSFS_MAX_LEN_PATHNAME - 1);
+			strscpy(new_list->target_pathname, "/data/adb", SUSFS_MAX_LEN_PATHNAME - 1);
+			INIT_LIST_HEAD(&new_list->list);
+			list_add_tail_rcu(&new_list->list, &LH_SUS_PATH_LOOP);
+			SUSFS_LOGI("target_pathname: '/data/adb', added to default sus_path loop\n");
+		}
+	}
+	mutex_unlock(&susfs_mutex_lock_sus_path);
+
+	if (ksu_cred)
+		susfs_run_sus_path_loop();
 }
 
 static inline bool is_i_uid_not_allowed(uid_t i_uid) {
@@ -1198,8 +1229,15 @@ void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id, unsigned lon
 
 /* spoof_uname */
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-static struct st_susfs_uname my_uname = {0};
-DEFINE_STATIC_KEY_FALSE(susfs_is_uname_spoof_buffer_set);
+/*
+ * Default to the stock taoyao release/version so uname() never exposes the
+ * custom kernel identity before userspace (BRENE/SuSFS) sets its own spoof.
+ */
+static struct st_susfs_uname my_uname = {
+	.release = "5.4.289-qgki-gd5a624529dc3",
+	.version = "#1 SMP PREEMPT Mon May 25 13:26:46 UTC 2026",
+};
+DEFINE_STATIC_KEY_TRUE(susfs_is_uname_spoof_buffer_set);
 static DEFINE_SEQLOCK(susfs_uname_seqlock);
 
 void susfs_set_uname(void __user **user_info) {
