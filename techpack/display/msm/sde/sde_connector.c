@@ -236,7 +236,7 @@ static int sde_backlight_setup(struct sde_connector *c_conn,
 					struct drm_device *dev)
 {
 	struct backlight_properties props;
-	struct dsi_display *display;
+	struct dsi_display *display = NULL;
 	struct dp_panel *dp_panel;
 	struct dsi_backlight_config *dsi_bl_config;
 	struct sde_kms *sde_kms;
