@@ -42,3 +42,5 @@ endif
 ifeq ($(CONFIG_DMA_SHARED_BUFFER),y)
 obj-$(CONFIG_BPF_SYSCALL) += dmabuf_iter.o
 endif
+
+obj-$(CONFIG_DEBUG_INFO_BTF_SYSFS) += sysfs_btf.o

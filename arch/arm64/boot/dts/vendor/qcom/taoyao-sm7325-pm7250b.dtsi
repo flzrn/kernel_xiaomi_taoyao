@@ -190,3 +190,4 @@ And public attribution of xiaomi platforms
 &qseecom_mem {
 	size = <0x0 0x2400000>;
 };
+
