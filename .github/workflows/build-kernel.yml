@@ -3,7 +3,7 @@ name: Build taoyao kernel
 on:
   workflow_dispatch:
   push:
-    branches: [lineage-23.2]
+    branches: [lineage-23.2, arunika-24.2]
     paths:
       - 'drivers/**'
       - 'arch/**'
