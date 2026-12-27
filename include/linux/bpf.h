@@ -1120,6 +1120,35 @@ _out:							\
 		_ret;					\
 	 })
 
+/* The low bit is the verdict. Higher bits carry hook-specific flags. */
+#define BPF_RET_BIND_NO_CAP_NET_BIND_SERVICE	(1 << 0)
+#define BPF_RET_SET_CN				(1 << 0)
+
+#define BPF_PROG_RUN_ARRAY_CG_FLAGS(array, ctx, func, ret_flags)	       \
+	({								       \
+		struct bpf_prog_array_item *_item;			       \
+		struct bpf_prog *_prog;					       \
+		struct bpf_prog_array *_array;				       \
+		u32 _result;						       \
+		u32 _ret = 1;						       \
+		migrate_disable();					       \
+		rcu_read_lock();					       \
+		_array = rcu_dereference(array);			       \
+		_item = &_array->items[0];				       \
+		while ((_prog = READ_ONCE(_item->prog))) {		       \
+			if (unlikely(bpf_cgroup_storage_set(_item->cgroup_storage))) \
+				break;					       \
+			_result = func(_prog, ctx);			       \
+			bpf_cgroup_storage_unset();			       \
+			_ret &= (_result & 1);				       \
+			*(ret_flags) |= _result >> 1;			       \
+			_item++;					       \
+		}							       \
+		rcu_read_unlock();					       \
+		migrate_enable();					       \
+		_ret;							       \
+	})
+
 /* To be used by __cgroup_bpf_run_filter_skb for EGRESS BPF progs
  * so BPF programs can request cwr for TCP packets.
  *
@@ -1142,34 +1171,17 @@ _out:							\
  *   2: NET_XMIT_CN       skb should be transmitted and cn
  *   3: -EPERM            skb should be dropped
  */
-#define BPF_PROG_CGROUP_INET_EGRESS_RUN_ARRAY(array, ctx, func)		\
-	({						\
-		struct bpf_prog_array_item *_item;	\
-		struct bpf_prog *_prog;			\
-		struct bpf_prog_array *_array;		\
-		u32 ret;				\
-		u32 _ret = 1;				\
-		u32 _cn = 0;				\
-		migrate_disable();			\
-		rcu_read_lock();			\
-		_array = rcu_dereference(array);	\
-		_item = &_array->items[0];		\
-		while ((_prog = READ_ONCE(_item->prog))) {		\
-			if (unlikely(bpf_cgroup_storage_set(_item->cgroup_storage)))	\
-				break;			\
-			ret = func(_prog, ctx);		\
-			bpf_cgroup_storage_unset();	\
-			_ret &= (ret & 1);		\
-			_cn |= (ret & 2);		\
-			_item++;			\
-		}					\
-		rcu_read_unlock();			\
-		migrate_enable();			\
-		if (_ret)				\
-			_ret = (_cn ? NET_XMIT_CN : NET_XMIT_SUCCESS);	\
-		else					\
-			_ret = (_cn ? NET_XMIT_DROP : -EPERM);		\
-		_ret;					\
+#define BPF_PROG_CGROUP_INET_EGRESS_RUN_ARRAY(array, ctx, func)		       \
+	({								       \
+		u32 _flags = 0;						       \
+		u32 _ret, _cn;						       \
+		_ret = BPF_PROG_RUN_ARRAY_CG_FLAGS(array, ctx, func, &_flags); \
+		_cn = _flags & BPF_RET_SET_CN;				       \
+		if (_ret)						       \
+			_ret = (_cn ? NET_XMIT_CN : NET_XMIT_SUCCESS);	       \
+		else							       \
+			_ret = (_cn ? NET_XMIT_DROP : -EPERM);		       \
+		_ret;							       \
 	})
 
 #define BPF_PROG_RUN_ARRAY(array, ctx, func)		\
@@ -1880,6 +1892,7 @@ extern const struct bpf_func_proto bpf_get_local_storage_proto;
 extern const struct bpf_func_proto bpf_strtol_proto;
 extern const struct bpf_func_proto bpf_strtoul_proto;
 extern const struct bpf_func_proto bpf_tcp_sock_proto;
+extern const struct bpf_func_proto bpf_get_netns_cookie_sockopt_proto;
 extern const struct bpf_func_proto bpf_jiffies64_proto;
 extern const struct bpf_func_proto bpf_get_ns_current_pid_tgid_proto;
 extern const struct bpf_func_proto bpf_event_output_data_proto;
