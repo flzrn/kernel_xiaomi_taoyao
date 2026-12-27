@@ -125,15 +125,13 @@ jobs:
           flash_boot;'''
           new = '''# vendor_boot install
           split_boot;
-          cd $AKHOME;
-          if [ -s "$SPLITIMG/ramdisk.cpio" -o -s "$SPLITIMG/ramdisk.cpio.gz" ]; then
-            unpack_ramdisk;
-            if [ -d "$RAMDISK/lib/modules" ]; then
-              rm -rf "$RAMDISK/lib/modules";
-              repack_ramdisk;
-              ui_print " " "Removed stock vendor_boot kernel modules (drivers are built-in).";
-            fi;
-            cd $AKHOME;
+          # Only modify ramdisks that actually carry stock first-stage modules
+          # (HyperOS). AOSP/EvoX vendor_boot has none, so leave its ramdisk
+          # byte-identical instead of unpacking it with cpio (which can fail in
+          # newer recoveries). magiskboot edits the cpio in place for stock.
+          if [ -s "$SPLITIMG/ramdisk.cpio" ] && magiskboot cpio "$SPLITIMG/ramdisk.cpio" "exists lib/modules" >/dev/null 2>&1; then
+            magiskboot cpio "$SPLITIMG/ramdisk.cpio" "rm -r lib/modules" >/dev/null 2>&1 || abort "Removing stock vendor_boot modules failed. Aborting...";
+            ui_print " " "Removed stock vendor_boot kernel modules (drivers are built-in).";
           fi;
           # vendor_boot has no kernel; hide Image so flash_boot does not copy it into split_img
           if [ -f "$AKHOME/Image" ]; then mv "$AKHOME/Image" "$AKHOME/Image.vb"; fi;
