@@ -18,6 +18,9 @@
 #include <linux/random.h>
 #include <linux/version.h>
 #include <linux/compat.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#include <linux/fileattr.h>
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
 #include <linux/fscrypt.h>
 #endif
@@ -57,7 +60,7 @@
 #define NM_NODE_HT_BITS 10
 static struct nm_uid_array __rcu *nm_uids = NULL;
 static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
-static DEFINE_MUTEX(nm_mutex);
+static struct mutex nm_mutex;
 static LIST_HEAD(nm_sb_list);
 static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
@@ -352,6 +355,16 @@ struct nm_del_hdr {
 # define __no_sanitize_undefined
 #endif
 
+#ifdef __has_attribute
+#if __has_attribute(uninitialized)
+#define _uninitialized __attribute__((uninitialized))
+#endif
+#endif
+
+#ifndef _uninitialized
+#define _uninitialized
+#endif
+
 #ifndef DCACHE_DONTCACHE
 # define DCACHE_DONTCACHE 0
 #endif
@@ -361,6 +374,9 @@ struct nm_del_hdr {
 #endif
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
+#endif
+#ifndef IS_CASEFOLDED
+# define IS_CASEFOLDED(inode) false
 #endif
 
 static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_inode)
@@ -381,22 +397,21 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
-    if (!r_inode) return;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    v_inode->i_atime_sec = r_inode->i_atime_sec;
-    v_inode->i_atime_nsec = r_inode->i_atime_nsec;
-    v_inode->i_mtime_sec = r_inode->i_mtime_sec;
-    v_inode->i_mtime_nsec = r_inode->i_mtime_nsec;
-    v_inode->i_ctime_sec = r_inode->i_ctime_sec;
-    v_inode->i_ctime_nsec = r_inode->i_ctime_nsec;
+    v_inode->i_atime_sec = r_inode ? r_inode->i_atime_sec : 0;
+    v_inode->i_atime_nsec = r_inode ? r_inode->i_atime_nsec : 0;
+    v_inode->i_mtime_sec = r_inode ? r_inode->i_mtime_sec : 0;
+    v_inode->i_mtime_nsec = r_inode ? r_inode->i_mtime_nsec : 0;
+    v_inode->i_ctime_sec = r_inode ? r_inode->i_ctime_sec : 0;
+    v_inode->i_ctime_nsec = r_inode ? r_inode->i_ctime_nsec : 0;
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-    v_inode->i_atime = r_inode->i_atime;
-    v_inode->i_mtime = r_inode->i_mtime;
-    inode_set_ctime_to_ts(v_inode, inode_get_ctime(r_inode));
+    v_inode->i_atime = r_inode ? r_inode->i_atime : (struct timespec64){0};
+    v_inode->i_mtime = r_inode ? r_inode->i_mtime : (struct timespec64){0};
+    inode_set_ctime_to_ts(v_inode, r_inode ? inode_get_ctime(r_inode) : (struct timespec64){0});
 #else
-    v_inode->i_atime = r_inode->i_atime;
-    v_inode->i_mtime = r_inode->i_mtime;
-    v_inode->i_ctime = r_inode->i_ctime;
+    v_inode->i_atime = r_inode ? r_inode->i_atime : (typeof(v_inode->i_atime)){0};
+    v_inode->i_mtime = r_inode ? r_inode->i_mtime : (typeof(v_inode->i_mtime)){0};
+    v_inode->i_ctime = r_inode ? r_inode->i_ctime : (typeof(v_inode->i_ctime)){0};
 #endif
 }
 
@@ -519,9 +534,15 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
         || m == RAMFS_MAGIC;
 }
 
-static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+static inline bool nm_backing_exact_names(struct inode *dir)
 {
-    if (!info->direct_ok || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+    unsigned long m = dir->i_sb->s_magic;
+    return (m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && !IS_CASEFOLDED(dir);
+}
+
+static bool nm_can_read_direct(struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+{
+    if (!info->direct_ok || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
         return false;
 
     return true;
